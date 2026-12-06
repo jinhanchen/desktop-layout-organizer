@@ -1,0 +1,4 @@
+bin/
+
+# Local benchmark reports, screenshots and fixture files
+/qa/*/
