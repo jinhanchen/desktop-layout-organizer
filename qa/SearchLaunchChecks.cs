@@ -130,8 +130,9 @@ internal static class SearchLaunchChecks
         int reads = 0, thread = 0, incorrect = 0, ui = Thread.CurrentThread.ManagedThreadId;
         using (var gate = new ManualResetEvent(false))
         using (var entered = new ManualResetEvent(false))
+        using (var highDpiGate = new ManualResetEvent(false))
         using (var context = new Organizer(null, data, null, true))
-        using (var loader = new GroupIconLoader(delegate(string path) {
+        using (var loader = new GroupIconLoader(delegate(string path, int pixels) {
             int here = Thread.CurrentThread.ManagedThreadId;
             if (here == ui || Thread.CurrentThread.GetApartmentState() != ApartmentState.STA ||
                 (thread != 0 && here != thread)) Interlocked.Increment(ref incorrect);
@@ -139,7 +140,8 @@ internal static class SearchLaunchChecks
             Interlocked.Increment(ref reads);
             entered.Set();
             gate.WaitOne(4000);
-            return new System.Drawing.Bitmap(8, 8);
+            if (pixels == 60) highDpiGate.WaitOne(4000);
+            return new System.Drawing.Bitmap(pixels, pixels);
         }))
         {
             var field = typeof(Organizer).GetField("GroupIcons", Fields | BindingFlags.Public);
@@ -165,7 +167,7 @@ internal static class SearchLaunchChecks
                 for (int i = 0; i < 5; i++) second.RefreshPanel();
                 var getIcon = typeof(GroupWindow).GetMethod("GetIcon", Fields);
                 for (int i = 0; i < 160; i++)
-                    getIcon.Invoke(first, new object[] { Path.Combine(Path.GetTempPath(), "overflow-" + i) });
+                    getIcon.Invoke(first, new object[] { Path.Combine(Path.GetTempPath(), "overflow-" + i), 40 });
                 Check((int)typeof(GroupIconLoader).GetField("outstanding", Fields).GetValue(loader) == 128 &&
                     !((System.Windows.Forms.Timer)typeof(GroupIconLoader).GetField("timer", Fields).GetValue(loader)).Enabled,
                     "slow shell bounds in-flight work and leaves the UI timer stopped");
@@ -173,10 +175,25 @@ internal static class SearchLaunchChecks
                 gate.Set();
                 var icons = (Dictionary<string,System.Drawing.Bitmap>)typeof(GroupWindow).GetField("icons", Fields).GetValue(second);
                 clock.Restart();
-                while (icons.Values.Any(image => image == null) && clock.ElapsedMilliseconds < 3500)
+                while (icons.Count < b.Paths.Count && clock.ElapsedMilliseconds < 3500)
                 { Application.DoEvents(); Thread.Sleep(5); }
                 Check(icons.Count == 8 && icons.Values.All(image => image != null) && reads == 9 &&
                     incorrect == 0 && !first.IsHandleCreated, "one shared STA worker, cached results, closed window receives no late image");
+                var path = b.Paths[0];
+                Check(icons[path].Width == 40, "96 DPI requests the 40-pixel gallery icon");
+                var previous = icons[path];
+                second.UpdatePlacement(new PlacedGroup { Group = b,
+                    Display = new Display { Bounds = display.Bounds, Dpi = 144, Primary = true }, Icon = 40,
+                    Bounds = new System.Drawing.Rectangle(520, 20, 450, 320) });
+                Check(ReferenceEquals(icons[path], previous), "moving to 150% keeps the previous icon visible during loading");
+                var late = new System.Drawing.Bitmap(40, 40);
+                Check(!second.AcceptIcon(path, 40, late) && ReferenceEquals(icons[path], previous),
+                    "a late 96-DPI result cannot replace the pending 144-DPI icon");
+                highDpiGate.Set();
+                clock.Restart();
+                while (icons[path].Width != 60 && clock.ElapsedMilliseconds < 3500)
+                { Application.DoEvents(); Thread.Sleep(5); }
+                Check(icons[path].Width == 60, "150% repaints the same shortcut from its new 60-pixel source");
                 CheckLoaderExit(second);
             }
         }
@@ -192,7 +209,7 @@ internal static class SearchLaunchChecks
                 entered.Set(); release.WaitOne(4000);
                 late = new System.Drawing.Bitmap(4, 4); return late;
             });
-            loader.TryRequest(new WeakReference<GroupWindow>(window), "fixture-exit");
+            loader.TryRequest(new WeakReference<GroupWindow>(window), "fixture-exit", 40);
             Check(entered.WaitOne(1500), "exit fixture entered its shell call");
             var worker = (Thread)typeof(GroupIconLoader).GetField("worker", Fields).GetValue(loader);
             var clock = Stopwatch.StartNew();

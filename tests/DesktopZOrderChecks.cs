@@ -48,6 +48,7 @@ internal static class DesktopZOrderChecks
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Run();
+            CheckLogon(Path.Combine(args[0], args[1] + "-login.xml"));
             return results.Any(line => line.StartsWith("FAIL", StringComparison.Ordinal)) ? 1 : 0;
         }
         catch (Exception error) { results.Add("FAIL " + error); return 1; }
@@ -81,6 +82,67 @@ internal static class DesktopZOrderChecks
             var above = new List<IntPtr> { existing.Handle };
             var firstPage = new[] { first, second };
             CheckOrder("quiet startup with an existing application", organizer, firstPage, above, host.Handle);
+
+            using (var logonHelper = new Form())
+            {
+                var helper = logonHelper.Handle;
+                Require(SetWindowPos(helper, GetWindow(host.Handle, 3), 0, 0, 0, 0, 0x0213) &&
+                    !IsWindowVisible(helper) && GetWindow(host.Handle, 3) == helper,
+                    "Could not put a hidden logon window directly above the desktop.");
+                Refresh(organizer);
+                CheckOrder("quiet startup with a hidden logon window", organizer, firstPage, above, host.Handle);
+                Require(GetWindow(host.Handle, 3) == helper,
+                    "A hidden logon window displaced an already valid desktop layout.");
+                results.Add("PASS hidden logon window does not become an insertion anchor");
+            }
+
+            using (var indicator = new DesktopIndicator())
+            {
+                indicator.Show();
+                Require(SetWindowPos(indicator.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0213) &&
+                    IsWindowVisible(indicator.Handle) && Below(host.Handle, indicator.Handle),
+                    "Could not place a visible nonactivating tool below the desktop.");
+                Refresh(organizer);
+                CheckOrder("visible input indicator below the desktop", organizer, firstPage, above, host.Handle);
+
+                // Windows can raise a Run dialog or folder window while its input indicator is present.
+                using (var dialog = new OrdinaryApplication())
+                {
+                    Refresh(organizer);
+                    CheckOrder("shell dialog opens while the indicator is present", organizer, firstPage,
+                        above.Concat(new[] { dialog.Handle }).ToList(), host.Handle);
+                }
+                Refresh(organizer);
+                CheckOrder("return after the shell dialog closes", organizer, firstPage, above, host.Handle);
+
+                var lastGrid = Field<List<GroupWindow>>(organizer, "windows").Last().Handle;
+                Require(SetWindowPos(indicator.Handle, lastGrid, 0, 0, 0, 0, 0x0213) &&
+                    Below(lastGrid, indicator.Handle) && Below(indicator.Handle, host.Handle),
+                    "Could not put the tool between the grids and the desktop.");
+                Refresh(organizer);
+                CheckOrder("visible tool above the desktop stays above the grids", organizer, firstPage,
+                    above.Concat(new[] { indicator.Handle }).ToList(), host.Handle);
+            }
+
+            using (var overlay = new DesktopIndicator(true))
+            {
+                overlay.Show();
+                const int overlayStyle = 0x08080020, toolStyle = 0x80;
+                Require((GetWindowLong(overlay.Handle, -20) & (overlayStyle | toolStyle)) == overlayStyle &&
+                    SetWindowPos(overlay.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0213) &&
+                    IsWindowVisible(overlay.Handle) && Below(host.Handle, overlay.Handle),
+                    "Could not reproduce a visible click-through helper under the desktop.");
+                using (var dialog = new OrdinaryApplication())
+                {
+                    Refresh(organizer);
+                    CheckOrder("open Run above a desktop raised over a click-through helper", organizer, firstPage,
+                        above.Concat(new[] { dialog.Handle }).ToList(), host.Handle);
+                }
+                Refresh(organizer);
+                CheckOrder("close Run while the click-through helper is still present", organizer, firstPage, above, host.Handle);
+            }
+
+            CheckShellInsertionPoint(organizer, host.Handle);
 
             // Exercise the real tray Open handler with a real settings form backed by an empty fixture inventory.
             using (var panel = new SettingsWindow(organizer, data.Groups, () => new DesktopView.DesktopItem[0], null, true, false))
@@ -118,6 +180,10 @@ internal static class DesktopZOrderChecks
                     Refresh(organizer);
                     CheckOrder("desktop host temporarily ahead of an application", organizer, firstPage,
                         above.Concat(new[] { host.Handle }).ToList(), IntPtr.Zero);
+                    Thread.Sleep(1050);
+                    Refresh(organizer);
+                    CheckOrder("long application overlap keeps the same desktop windows ready", organizer, firstPage,
+                        above.Concat(new[] { host.Handle }).ToList(), IntPtr.Zero);
                     if (!SetWindowPos(host.Handle, IntPtr.Zero, -30000, -30000, 1, 1, 0x0214)) throw new Win32Exception();
                     Refresh(organizer);
                     CheckOrder("offscreen replacement host above applications", organizer, firstPage,
@@ -134,6 +200,93 @@ internal static class DesktopZOrderChecks
                     CheckOrder("show a new group while the desktop host is missing", organizer, new[] { next }, above, IntPtr.Zero);
                 }
             }
+        }
+    }
+
+    private static void CheckLogon(string path)
+    {
+        Require(Program.IsLogon(new[] { "--STARTUP" }) && !Program.IsLogon(new string[0]),
+            "Interactive and logon commands must remain distinct.");
+        var group = new Group { Name = "Login", Paths = { Application.ExecutablePath } };
+        var data = new OrganizerData { UseDesktopLayer = true, HideGroupedIcons = false, Groups = { group } };
+        using (var ready = new ManualResetEvent(false))
+        using (var app = new Organizer(new DataFile(path), data, null, true))
+        {
+            var window = Field<List<GroupWindow>>(app, "windows").Single();
+            Require(!window.Visible && Field<NotifyIcon>(app, "tray").Visible &&
+                Field<SettingsWindow>(app, "manager") == null, "Logon must wait for Explorer in the tray.");
+            int reads = 0;
+            var reader = new DesktopInventoryReader(delegate {
+                if (Interlocked.Increment(ref reads) == 1) return null;
+                ready.WaitOne(12000);
+                return new[] {
+                    new DesktopView.DesktopItem { Name = "Grouped", Path = Application.ExecutablePath },
+                    new DesktopView.DesktopItem { Name = "Loose", Path = typeof(string).Assembly.Location }
+                };
+            });
+            typeof(Organizer).GetField("desktopInventory", PrivateInstance).SetValue(app, reader);
+            using (var host = new DesktopFixture())
+            {
+                host.AddList();
+                var clock = Stopwatch.StartNew();
+                while (Volatile.Read(ref reads) < 2 && clock.ElapsedMilliseconds < 8000)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Require(reads >= 2 && !window.Visible, "Groups appeared before the filtered desktop, or no automatic retry.");
+                bool ordered = false;
+                window.VisibleChanged += delegate {
+                    if (!window.Visible) return;
+                    var layer = Field<DesktopLayerWindow>(app, "desktopLayer");
+                    if (layer == null || !layer.Visible) return;
+                    var list = (ListView)layer.Controls[0];
+                    ordered = list.Items.Count == 1 && list.Items[0].Text == "Loose";
+                };
+                ready.Set();
+                clock.Restart();
+                while (!window.Visible && clock.ElapsedMilliseconds < 4000)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Require(window.Visible && window.HasPresentedLayer && ordered &&
+                    Field<SettingsWindow>(app, "manager") == null && !File.Exists(path),
+                    "Expected a filtered desktop and a group without click, manager or layout write.");
+                results.Add("PASS delayed Explorer, failed inventory retry, deduplication before group presentation and tray-only logon");
+                var desktop = Field<DesktopLayerWindow>(app, "desktopLayer");
+                var rows = (ListView)desktop.Controls[0];
+                string reference = typeof(string).Assembly.Location;
+                app.AddPaths(group, new[] { reference });
+                Require(rows.Items.Count == 0 && group.Paths.Contains(reference) && File.Exists(reference),
+                    "Dropping into a group left a duplicate until the next timer tick.");
+                app.RemovePath(group, reference);
+                desktop.SetItems(new[] { new DesktopView.DesktopItem { Name = "Loose", Path = reference } },
+                    System.Drawing.Point.Empty);
+                Require(app.ChangeMembership(null, group, new[] { reference }, null) && rows.Items.Count == 0,
+                    "Manager assignment left a duplicate until the next timer tick.");
+                results.Add("PASS immediate duplicate removal on drop and manager assignment");
+            }
+        }
+    }
+
+    private static void CheckShellInsertionPoint(Organizer organizer, IntPtr host)
+    {
+        using (var boundary = new Form { TopMost = true })
+        using (var helper = new Form())
+        {
+            boundary.Show();
+            Require(SetWindowPos(helper.Handle, GetWindow(host, 3), 0, 0, 0, 0, 0x0213) &&
+                GetWindow(host, 3) == helper.Handle && !IsWindowVisible(helper.Handle),
+                "The native test needs an ordinary shell-owned sibling immediately above the desktop.");
+            var groups = new HashSet<IntPtr>(Field<List<GroupWindow>>(organizer, "windows")
+                .Select(window => window.Handle));
+            var resolve = typeof(Platform).GetMethod("DesktopInsertionPoint", BindingFlags.NonPublic | BindingFlags.Static);
+            Require(resolve != null, "The organizer has no shell-sibling fallback.");
+            var anchor = (IntPtr)resolve.Invoke(null, new object[] { host, boundary.Handle, groups });
+            Require(anchor == helper.Handle && (GetWindowLong(anchor, -20) & 8) == 0,
+                "The fallback must use the shell-owned non-topmost window without promoting the grids.");
+            results.Add("PASS Show Desktop fallback selects the non-topmost shell sibling");
         }
     }
 
@@ -199,9 +352,42 @@ internal static class DesktopZOrderChecks
         }
     }
 
+    private static bool Below(IntPtr upper, IntPtr lower)
+    {
+        for (var window = GetWindow(upper, 2); window != IntPtr.Zero; window = GetWindow(window, 2))
+            if (window == lower) return true;
+        return false;
+    }
+
     private static void Require(bool condition, string detail)
     {
         if (!condition) throw new InvalidOperationException(detail);
+    }
+
+    private sealed class DesktopIndicator : Form
+    {
+        private readonly bool clickThrough;
+        protected override bool ShowWithoutActivation { get { return true; } }
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                parameters.ExStyle |= clickThrough ? 0x20 : 0x80; // WS_EX_TRANSPARENT or WS_EX_TOOLWINDOW
+                return parameters;
+            }
+        }
+
+        internal DesktopIndicator(bool clickThrough = false)
+        {
+            this.clickThrough = clickThrough;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = new System.Drawing.Rectangle(32, 32, 160, 42);
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = clickThrough;
+            if (clickThrough) Opacity = 0.99;
+        }
     }
 
     private sealed class OrdinaryApplication : IDisposable
@@ -267,13 +453,20 @@ internal static class DesktopZOrderChecks
             foreach (var name in new[] { "WorkerW", "SHELLDLL_DefView" })
             {
                 var cls = new WindowClass { className = name, instance = instance, procedure = procedure };
-                if (RegisterClass(ref cls) == 0) throw new Win32Exception();
+                if (RegisterClass(ref cls) == 0 && Marshal.GetLastWin32Error() != 1410) throw new Win32Exception();
             }
             Handle = CreateWindowEx(0, "WorkerW", "QA desktop host", 0x90000000, 0, 0, 800, 600,
                 IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
             if (Handle == IntPtr.Zero || CreateWindowEx(0, "SHELLDLL_DefView", "", 0x50000000, 0, 0, 800, 600,
                 Handle, IntPtr.Zero, instance, IntPtr.Zero) == IntPtr.Zero) throw new Win32Exception();
             Require(Platform.DesktopHost() == Handle, "Organizer did not discover the synthetic desktop host.");
+        }
+
+        public void AddList()
+        {
+            if (CreateWindowEx(0, "SysListView32", "", 0x50000000, 0, 0, 800, 600,
+                Platform.DesktopViewWindow(Handle), IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero) == IntPtr.Zero)
+                throw new Win32Exception();
         }
 
         public void Dispose()

@@ -33,7 +33,11 @@ internal sealed partial class SettingsWindow : Form
     private readonly Action showPendingSettings;
     private readonly ImageList icons, largeIcons;
     private readonly List<Bitmap> catalogImages = new List<Bitmap>();
-    private readonly Dictionary<string, int> imageKeys = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    private sealed class CatalogIcon
+    {
+        internal int Index, RequestedPixels;
+    }
+    private readonly Dictionary<string, CatalogIcon> imageKeys = new Dictionary<string, CatalogIcon>(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ListViewItem> pendingRows =
         new Dictionary<string, ListViewItem>(StringComparer.OrdinalIgnoreCase);
     private readonly BlockingCollection<string> catalogRequests = new BlockingCollection<string>();
@@ -41,6 +45,7 @@ internal sealed partial class SettingsWindow : Form
         new Dictionary<string, List<GalleryEntry>>(StringComparer.OrdinalIgnoreCase);
     private Thread catalogWorker;
     private volatile bool catalogClosing;
+    private volatile int catalogPixels = 44;
     private DesktopView.DesktopItem[] inventory;
     private DesktopView.DesktopItem[] unassigned = new DesktopView.DesktopItem[0];
     private Group current;
@@ -102,7 +107,7 @@ internal sealed partial class SettingsWindow : Form
             Margin = Padding.Empty };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ScalePixels(174)));
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, ScalePixels(33)));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, ScalePixels(48)));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         Controls.Add(root);
         BuildCaption(root);
@@ -123,7 +128,7 @@ internal sealed partial class SettingsWindow : Form
         root.Controls.Add(left, 0, 0);
         root.SetRowSpan(left, 2);
         var badge = new ChromeDragPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent,
-            Margin = new Padding(ScalePixels(16), 0, 0, ScalePixels(19)), AccessibleName = "多屏桌面整理器" };
+            Margin = new Padding(ScalePixels(16), 0, 0, ScalePixels(20)), AccessibleName = "多屏桌面整理器" };
         badge.Paint += delegate(object sender, PaintEventArgs args) { DrawBrandMark(badge, args.Graphics); };
         left.Controls.Add(badge, 0, 0);
         navigation = new MaterialFlow { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown,
@@ -140,7 +145,7 @@ internal sealed partial class SettingsWindow : Form
         main.Margin = Padding.Empty;
         main.BackColor = Color.Transparent;
         main.Padding = new Padding(ScalePixels(25), ScalePixels(2), ScalePixels(15), ScalePixels(14));
-        main.RowStyles.Add(new RowStyle(SizeType.Absolute, ScalePixels(79)));
+        main.RowStyles.Add(new RowStyle(SizeType.Absolute, ScalePixels(64)));
         main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         main.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         root.Controls.Add(main, 1, 1);
@@ -423,11 +428,17 @@ internal sealed partial class SettingsWindow : Form
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == 0x83 && message.LParam != IntPtr.Zero) // WM_NCCALCSIZE
+        {
+            CalculateClientFrame(ref message);
+            return;
+        }
         if (message.Msg == 0x46) PreventStaleResizePixels(message.LParam);
         if (message.Msg == 0x84)
         {
             base.WndProc(ref message);
-            if (message.Result.ToInt32() == 1 && InCaption(message.LParam)) message.Result = new IntPtr(CaptionHit);
+            if (message.Result.ToInt32() == 1 && InCaption(message.LParam))
+                message.Result = new IntPtr(CaptionHitAt(message.LParam));
             return;
         }
         if (message.Msg != 0x02E0)
@@ -675,9 +686,9 @@ internal sealed partial class SettingsWindow : Form
     private int GetCatalogIcon(string path, GalleryEntry entry)
     {
         if (string.IsNullOrEmpty(path)) return 0;
-        int index;
-        if (imageKeys.TryGetValue(path, out index)) return index;
         if (path.StartsWith(@"\")) return 0;
+        CatalogIcon cached;
+        if (imageKeys.TryGetValue(path, out cached) && cached.RequestedPixels >= catalogPixels) return cached.Index;
         List<GalleryEntry> controls;
         if (!waitingIcons.TryGetValue(path, out controls))
         {
@@ -691,37 +702,47 @@ internal sealed partial class SettingsWindow : Form
                 catalogWorker.Start();
             }
         }
-        if (entry != null) controls.Add(entry);
-        return 0;
+        if (entry != null && !controls.Contains(entry)) controls.Add(entry);
+        return cached == null ? 0 : cached.Index;
     }
 
     private void LoadCatalogIcons()
     {
-        foreach (string path in catalogRequests.GetConsumingEnumerable())
+        try
         {
-            if (catalogClosing) return;
-            byte[] bytes = null;
-            try
+            foreach (string path in catalogRequests.GetConsumingEnumerable())
             {
-                using (var icon = ShellIcons.Read(path))
-                if (icon != null)
+                if (catalogClosing) continue;
+                int pixels = catalogPixels;
+                byte[] bytes = null;
+                try
                 {
-                    using (var bitmap = icon.ToBitmap())
+                    using (var bitmap = ShellIcons.ReadBitmap(path, pixels))
                     using (var stream = new MemoryStream())
                     {
-                        bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
-                        bytes = stream.ToArray();
+                        if (bitmap != null)
+                        {
+                            bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+                            bytes = stream.ToArray();
+                        }
                     }
                 }
+                catch (IOException) { }
+                catch (System.Runtime.InteropServices.ExternalException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (ArgumentException) { }
+                catch (OutOfMemoryException) { } // GDI+ reports this for some invalid images.
+                if (catalogClosing) continue;
+                string requestedPath = path;
+                try { BeginInvoke(new Action(delegate {
+                    if (catalogClosing) return;
+                    if (pixels < catalogPixels) catalogRequests.Add(requestedPath);
+                    else CompleteCatalogIcon(requestedPath, bytes);
+                })); }
+                catch (InvalidOperationException) { /* The panel closed during extraction. */ }
             }
-            catch (IOException) { }
-            catch (System.Runtime.InteropServices.ExternalException) { }
-            catch (UnauthorizedAccessException) { }
-            if (catalogClosing) return;
-            string requestedPath = path;
-            try { BeginInvoke(new Action(() => CompleteCatalogIcon(requestedPath, bytes))); }
-            catch (InvalidOperationException) { if (catalogClosing) return; }
         }
+        finally { catalogRequests.Dispose(); }
     }
 
     private void CompleteCatalogIcon(string path, byte[] bytes)
@@ -731,29 +752,41 @@ internal sealed partial class SettingsWindow : Form
         if (!waitingIcons.TryGetValue(path, out waiting)) return;
         waitingIcons.Remove(path);
 
-        int index;
-        if (!imageKeys.TryGetValue(path, out index))
+        CatalogIcon cached;
+        if (!imageKeys.TryGetValue(path, out cached))
         {
-            index = 0;
-            if (bytes != null)
-                using (var stream = new MemoryStream(bytes))
-                using (var bitmap = new Bitmap(stream))
-                {
-                    index = icons.Images.Count;
-                    CacheIcon(bitmap);
-                }
-            imageKeys[path] = index;
+            cached = new CatalogIcon();
+            imageKeys.Add(path, cached);
         }
+        cached.RequestedPixels = catalogPixels;
+        if (bytes != null)
+            using (var stream = new MemoryStream(bytes))
+            using (var bitmap = new Bitmap(stream))
+                if (cached.Index == 0)
+                {
+                    CacheIcon(bitmap);
+                    cached.Index = catalogImages.Count - 1;
+                }
+                else
+                {
+                    int slot = cached.Index;
+                    ReplaceListIcon(icons, slot, bitmap);
+                    ReplaceListIcon(largeIcons, slot, bitmap);
+                    var owned = new Bitmap(bitmap);
+                    catalogImages[slot].Dispose();
+                    catalogImages[slot] = owned;
+                }
         foreach (var entry in waiting)
         {
-            entry.Icon = index;
+            entry.Icon = cached.Index;
             galleryCards.ChangedIcon(entry);
         }
         ListViewItem row;
         if (pendingRows.TryGetValue(path, out row))
         {
             pendingRows.Remove(path);
-            row.ImageIndex = index;
+            if (row.ImageIndex != cached.Index) row.ImageIndex = cached.Index;
+            else if (bytes != null && row.ListView == items) items.RedrawItems(row.Index, row.Index, true);
         }
     }
 
@@ -763,6 +796,14 @@ internal sealed partial class SettingsWindow : Form
         catalogImages.Add(owned);
         icons.Images.Add(owned);
         largeIcons.Images.Add(owned);
+    }
+
+    private static void ReplaceListIcon(ImageList list, int slot, Bitmap source)
+    {
+        // Unlike Images.Add, the .NET Framework indexer crops a larger source to the native slot.
+        if (source.Size == list.ImageSize) { list.Images[slot] = source; return; }
+        using (var scaled = ShellIcons.ScaleBitmap(source, list.ImageSize.Width))
+            list.Images[slot] = scaled;
     }
 
     private string[] SelectedPaths()

@@ -38,7 +38,8 @@ internal static class GroupItems
 
         public bool Equals(string left, string right)
         {
-            return StringComparer.OrdinalIgnoreCase.Equals(Key(left), Key(right));
+            return StringComparer.OrdinalIgnoreCase.Equals(left, right) ||
+                StringComparer.OrdinalIgnoreCase.Equals(Key(left), Key(right));
         }
 
         public int GetHashCode(string path)

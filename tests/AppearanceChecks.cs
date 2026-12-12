@@ -19,8 +19,9 @@ internal static class AppearanceChecks
         Material();
         ReentrantWallpaper();
         Symbols();
+        CompactRows();
         HoverFeedback();
-        Console.WriteLine("PASS appearance: legacy XML, validation, group inheritance, cached blur, transparency and tint pixels, 8 symbols");
+        Console.WriteLine("PASS appearance: legacy XML, validation, inheritance, cached blur, transparency, 14 symbols and 5 actions");
     }
 
     private static void HoverFeedback()
@@ -196,10 +197,33 @@ internal static class AppearanceChecks
         }
     }
 
+    private static void CompactRows()
+    {
+        foreach (int height in new[] { 310, 334, 337, 367 })
+        {
+            int pitch = GroupViewport.CompactPitch(height, 126, 5);
+            var view = new GroupViewport(new Rectangle(8, 54, 360, height), 120, pitch, 15, false, 0);
+            Check(view.Area.Contains(view.Cell(8)) && view.Hit(view.Cell(8).Location) == 8 &&
+                view.Insertion(view.Cell(8).Location) == 8, "Three visible rows must agree with hit testing.");
+            var end = new GroupViewport(view.Area, 120, pitch, 15, false, view.MaximumOffset);
+            Check(end.Area.Contains(end.Cell(14)) && end.Hit(end.Cell(14).Location) == 14,
+                "The final item must remain accessible after scrolling.");
+        }
+        Check(GroupViewport.CompactPitch(310, 126, 2) == 126, "Do not shrink rows that already fit.");
+    }
+
     private static void Symbols()
     {
         var seen = new HashSet<string>();
-        foreach (string symbol in new[] { "grid", "folder", "star", "work", "code", "music", "game", "layers" })
+        var automatic = new Group { Name = "AI 游戏" };
+        Check(AppearanceStyle.EffectiveSymbol(automatic) == "game" && automatic.Symbol == "", "Automatic icon is display-only.");
+        automatic.Symbol = "branch";
+        automatic.Name = "个人空间";
+        Check(AppearanceStyle.EffectiveSymbol(automatic) == "branch", "A manual icon must survive a rename.");
+        automatic.Symbol = "";
+        Check(AppearanceStyle.EffectiveSymbol(automatic) == "person", "Automatic icon follows the current group name.");
+        foreach (string symbol in new[] { "grid", "folder", "star", "work", "code", "music", "game", "layers",
+            "spark", "person", "branch", "bot", "apps", "sun", "collapse", "expand", "locked", "unlocked", "more" })
         using (var icon = new Bitmap(36, 36))
         using (var g = Graphics.FromImage(icon))
         {

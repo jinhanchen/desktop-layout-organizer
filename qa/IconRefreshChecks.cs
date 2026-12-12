@@ -46,6 +46,9 @@ internal static class IconRefreshChecks
             Run("native region comparison on a local test HWND", NativeRegion);
             Run("native refresh events on private test HWNDs", NativeEvents);
             Run("idle desktop audit and stale result handling", BackgroundAudit);
+            Run("organize on the external display that contains the grids", () => ExternalFolder(false, false));
+            Run("creating and renaming a folder on the higher-DPI laptop keeps existing external icons in place", () => ExternalFolder(true, false));
+            Run("a delayed Explorer move after folder creation is reconciled", () => ExternalFolder(true, true));
         }
         catch (Exception error) { results.Add(error.ToString()); failures++; }
         File.WriteAllLines(Path.Combine(args[0], args[1] + ".txt"), results, Encoding.UTF8);
@@ -66,7 +69,10 @@ internal static class IconRefreshChecks
 
     private sealed class Fake : IDesktopIconView
     {
-        internal readonly Rectangle Desktop = new Rectangle(-100, 80, 900, 600);
+        internal Rectangle Desktop = new Rectangle(-100, 80, 900, 600);
+        internal Func<Point, Size> RowSize = point => new Size(46, 54);
+        internal bool AllowArrange;
+        internal int PositionCalls;
         internal DesktopView.DesktopItem[] Shell;
         internal DesktopView.VisualRow[] Visual;
         internal Rectangle[] Holes = new Rectangle[0];
@@ -87,7 +93,7 @@ internal static class IconRefreshChecks
         internal void SyncVisual()
         {
             Visual = Shell.Select(item => new DesktopView.VisualRow { Name = item.Name, Bounds = new Rectangle(
-                Desktop.X + item.Position.Value.X, Desktop.Y + item.Position.Value.Y, 46, 54) }).ToArray();
+                Point.Add(item.Position.Value, new Size(Desktop.Location)), RowSize(item.Position.Value)) }).ToArray();
         }
         internal bool Hides(Point point) { return RegionPresent && Holes.Any(hole => hole.Contains(point)); }
         public bool OwnsMask { get; private set; }
@@ -108,10 +114,22 @@ internal static class IconRefreshChecks
             if (FailVisual) throw new COMException("simulated accessibility delay");
             return Visual;
         }
-        public bool AutoArrangeEnabled() { return true; }
+        public bool AutoArrangeEnabled() { return !AllowArrange; }
         public Point IconSpacing() { return new Point(75, 75); }
         public bool PositionIcons(DesktopIconLayout.Placement[] moves, int count, Func<bool> allowed)
-        { throw new Exception("Unexpected positioning request."); }
+        {
+            if (!AllowArrange || count != Shell.Length) throw new Exception("Unexpected positioning request.");
+            if (allowed != null && !allowed()) return false;
+            PositionCalls++;
+            foreach (var move in moves)
+            {
+                var item = Shell[move.Item.Index];
+                if (item.Path != move.Item.Path) throw new Exception("Wrong shell item identity.");
+                item.Position = move.Position;
+            }
+            SyncVisual();
+            return true;
+        }
         public HashSet<int> SelectedIndices() { return new HashSet<int>(Shell.Where(i => Selected.Contains(i.Path)).Select(i => i.Index)); }
         public void SetSelectedIcons(DesktopView.DesktopItem[] items, int count) { Selections++; Selected = items.Select(i => i.Path).ToArray(); }
         public void Mask(Size size, IEnumerable<Rectangle> cutouts)
@@ -135,6 +153,65 @@ internal static class IconRefreshChecks
         if (!view.Hides(First) || view.Hides(Second) || filter.SelectionSnapshot == null)
             throw new Exception("Expected the baseline to hide only the collected item.");
         return filter;
+    }
+
+    private static void ExternalFolder(bool externalPrimary, bool delayed)
+    {
+        var external = new Display { Id = "external", Dpi = 96, Primary = externalPrimary,
+            Bounds = new Rectangle(externalPrimary ? 0 : -600, externalPrimary ? 0 : 150, 600, 450) };
+        var laptop = new Display { Id = "laptop", Dpi = 144, Primary = !externalPrimary,
+            Bounds = new Rectangle(externalPrimary ? 600 : 0, externalPrimary ? -150 : 0, 900, 600) };
+        external.Work = external.Bounds;
+        laptop.Work = laptop.Bounds;
+        var topology = new Topology(new[] { laptop, external });
+        var v = new Fake { AllowArrange = true, Desktop = Rectangle.Union(external.Bounds, laptop.Bounds) };
+        var origin = new Size(v.Desktop.Location);
+        Func<Point, bool> onExternal = p => external.Work.Contains(Point.Add(p, origin));
+        if (!delayed)
+            v.RowSize = p => onExternal(p) ? new Size(46, 54) : new Size(91, 102);
+        var bounds = external.Work;
+        var grid = new Rectangle(bounds.X + 300, bounds.Y, 300, 450);
+        var reserved = new[] { grid };
+        var initial = Enumerable.Range(0, 18).Select(i => new DesktopView.DesktopItem {
+            Index = i, Path = i == 17 ? Grouped : @"C:\qa\loose-" + i, Name = i == 17 ? "grouped.txt" : "loose-" + i,
+            Position = Point.Subtract(new Point(bounds.Left + 10 + (i == 17 ? 4 : i / 6) * 75,
+                bounds.Top + 2 + (i == 17 ? 0 : i % 6) * 75), origin)
+        }).ToArray();
+        v.Shell = initial;
+        v.SyncVisual();
+        using (var filter = new DesktopIconFilter(() => v))
+        {
+            Action<long> sync = now => { filter.ViewChanged(); filter.Apply(Group, now, topology, () => true, v.ListWindow, reserved); };
+            sync(0);
+            var old = initial.Where(i => i.Path != Grouped).ToDictionary(i => i.Path, i => i.Position.Value);
+            Check(old.Values.All(onExternal), "all current visible icons are on the grid display");
+            var newPosition = Point.Subtract(new Point(laptop.Work.Left + 10, laptop.Work.Top + 2), origin);
+            var folder = new DesktopView.DesktopItem { Index = initial.Length, Path = @"C:\qa\New folder", Name = "New folder", Position = newPosition };
+            v.Shell = initial.Concat(new[] { folder }).ToArray();
+            v.SyncVisual();
+            sync(180);
+            Check(onExternal(folder.Position.Value) && initial.Where(i => i.Path != Grouped).All(i => i.Position == old[i.Path]),
+                "a new folder on the laptop fills a free external slot without moving existing visible icons");
+            if (delayed)
+            {
+                folder.Position = newPosition;
+                v.SyncVisual();
+                sync(1200);
+                Check(onExternal(folder.Position.Value), "an Explorer move after the initial pack is repaired despite unchanged item count/names");
+            }
+            folder.Path = @"C:\qa\My folder";
+            folder.Name = "My folder";
+            v.SyncVisual();
+            sync(1900);
+            var visible = v.Shell.Where(i => i.Path != Grouped).Select(i => i.Position.Value).ToArray();
+            Check(visible.All(onExternal) && visible.Distinct().Count() == visible.Length &&
+                initial.Where(i => i.Path != Grouped).All(i => i.Position == old[i.Path]) &&
+                visible.All(p => !grid.Contains(Point.Add(p, origin)) && !v.Hides(p)) &&
+                v.Hides(initial.Last().Position.Value), "rename preserves unique, visible slots outside the grid; grouped item stays hidden");
+            int moves = v.PositionCalls;
+            sync(4800);
+            Check(v.PositionCalls == moves, "no extra positioning on a settled desktop");
+        }
     }
 
     private static void BriefEmpty()

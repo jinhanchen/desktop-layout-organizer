@@ -293,6 +293,32 @@ internal static class InteractionChecks
         form.Size=size;FrameQa.Pump(100);
     }
 
+    private static void CheckBareCaption(Button button, bool expectRed)
+    {
+        using (var background = new Bitmap(button.Width, button.Height))
+        using (var rendered = new Bitmap(button.Width, button.Height))
+        {
+            var paintUnder = typeof(SettingsWindow).GetMethod("PaintUnder",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            using (var graphics = Graphics.FromImage(background))
+                paintUnder.Invoke(null, new object[] { button, graphics, button.ClientRectangle });
+            button.DrawToBitmap(rendered, button.ClientRectangle);
+            bool hasInk = false, hasRed = false, outside = false;
+            var symbol = Rectangle.Inflate(button.ClientRectangle, -button.Width / 4, -button.Height / 6);
+            for (int y = 0; y < button.Height; y++)
+                for (int x = 0; x < button.Width; x++)
+                {
+                    var px = rendered.GetPixel(x, y);
+                    if (px.ToArgb() == background.GetPixel(x, y).ToArgb()) continue;
+                    if (!symbol.Contains(x, y)) outside = true;
+                    hasInk = true;
+                    if (px.R > px.G + 50) hasRed = true;
+                }
+            Verify(hasInk && !outside && hasRed == expectRed,
+                button.AccessibleName + " paints only the glyph over the title bar; close hover=" + expectRed);
+        }
+    }
+
     private static void CheckTitle(Form form)
     {
         var titleButtons=FrameQa.Children(form).OfType<Button>().Where(b=>b.Visible&&
@@ -304,6 +330,19 @@ internal static class InteractionChecks
         Verify(max!=null&&min!=null&&close!=null,"three actual client area caption controls are exposed");
         Verify(min.Left<max.Left && max.Left<close.Left,"caption buttons run minimize, maximize, close from left to right");
         var origin=form.PointToScreen(Point.Empty);
+        if (!SystemInformation.HighContrast)
+        {
+            int top = origin.Y + 1;
+            var edgePoints = new[] { new Point(origin.X + 1, top), new Point(origin.X + form.ClientSize.Width / 2, top),
+                new Point(origin.X + form.ClientSize.Width - 2, top) };
+            var hits = edgePoints.Select(p => FrameQa.SendMessage(form.Handle, 0x84, IntPtr.Zero, Pack(p)).ToInt32());
+            Verify(hits.SequenceEqual(new[] { 13, 12, 14 }), "restored top corners and edge retain resize hit targets");
+            foreach (var button in titleButtons) CheckBareCaption(button, false);
+            FrameQa.SendMessage(close.Handle, 0x200, IntPtr.Zero, Pack(new Point(close.Width / 2, close.Height / 2)));
+            CheckBareCaption(close, true);
+            FrameQa.SendMessage(close.Handle, 0x2a3, IntPtr.Zero, IntPtr.Zero);
+            CheckBareCaption(close, false);
+        }
         Point drag=Point.Empty;
         for(int y=6;y<70&&drag.IsEmpty;y+=4)
             for(int x=form.ClientSize.Width/4;x<form.ClientSize.Width*2/3 && drag.IsEmpty;x+=35)
@@ -320,6 +359,14 @@ internal static class InteractionChecks
         Verify(!edge.IsEmpty,"lower right window edge exposes native resize hit");
         FrameQa.SendMessage(form.Handle,0xA3,new IntPtr(2),Pack(drag)); FrameQa.Pump(240);
         Verify(form.WindowState==FormWindowState.Maximized,"double-click on a caption hit maximizes the window");
+        var monitor = Screen.FromControl(form);
+        var maximizedClient = form.RectangleToScreen(form.ClientRectangle);
+        Verify(maximizedClient.Top == monitor.WorkingArea.Top || maximizedClient.Top == monitor.Bounds.Top,
+            "maximized header starts at the visible top edge");
+        var cornerPoint = new Point(maximizedClient.Right - 1, maximizedClient.Top);
+        Verify(close.RectangleToScreen(close.ClientRectangle).Contains(cornerPoint) &&
+            new[] { min, max, close }.All(b => b.RectangleToScreen(b.ClientRectangle).Top == maximizedClient.Top),
+            "maximized caption targets extend to the top and the close target reaches the screen corner");
         ClickButton(form,max);
         Verify(form.WindowState==FormWindowState.Normal,"caption restore returns to the original window state");
         ClickButton(form,max);

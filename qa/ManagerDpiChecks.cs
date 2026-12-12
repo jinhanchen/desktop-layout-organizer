@@ -50,6 +50,11 @@ internal static class ManagerDpiChecks
                 var baseline = Measure(form, 96, args[0], "96");
                 var large = Measure(form, 144, args[0], "144");
                 var back = Measure(form, 96, args[0], "96-return");
+                foreach (int dpi in new[] { 96, 120, 144 })
+                {
+                    Switch(form, dpi);
+                    CheckCaptionGeometry(form, dpi);
+                }
                 for (int i = 0; i < 4; ++i)
                 {
                     var names = new[] { "page title glyph", "layout card title glyph", "layout card summary glyph", "card pitch" };
@@ -67,6 +72,24 @@ internal static class ManagerDpiChecks
         catch (Exception error) { report.Add(error.ToString()); failed = true; }
         File.WriteAllLines(Path.Combine(args[0], args[1] + ".txt"), report, Encoding.UTF8);
         return failed ? 1 : 0;
+    }
+
+    private static void CheckCaptionGeometry(Form form, int dpi)
+    {
+        var controls = Descendants(form).ToList();
+        var logo = controls.Single(c => c.AccessibleName == "多屏桌面整理器");
+        var buttons = new[] { "最小化", "最大化", "关闭" }.Select(name =>
+            controls.OfType<Button>().Single(b => b.AccessibleName == name)).ToArray();
+        var boxes = buttons.Select(b => b.RectangleToScreen(b.ClientRectangle)).ToArray();
+        var client = form.RectangleToScreen(form.ClientRectangle);
+        var brand = logo.RectangleToScreen(logo.ClientRectangle);
+        Assert(boxes.All(r => r.Size == boxes[0].Size && Math.Abs((r.Top + r.Bottom) - (brand.Top + brand.Bottom)) <= 2)
+            && boxes[0].Right == boxes[1].Left && boxes[1].Right == boxes[2].Left,
+            dpi + " DPI caption targets are level with the brand and have equal spacing");
+        Assert(boxes[0].Top - client.Top >= 10 * dpi / 96 && client.Right - boxes[2].Right >= 11 * dpi / 96,
+            dpi + " DPI caption controls have top and right insets");
+        if (!SystemInformation.HighContrast)
+            Assert(Math.Abs(client.Top - form.Top) <= 1, dpi + " DPI restored window has no native strip above the material");
     }
 
     private static void Switch(Form form, int dpi)

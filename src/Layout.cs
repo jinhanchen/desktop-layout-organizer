@@ -97,6 +97,7 @@ public sealed class OrganizerData
     public bool AutoSaveLayout = true;
     public bool StartWithWindows = true;
     public bool HideGroupedIcons = true;
+    public bool UseDesktopLayer;
     private AppearanceSettings appearance = new AppearanceSettings();
     public AppearanceSettings Appearance
     {

@@ -147,17 +147,6 @@ internal static class LayoutChecks
             GridResize.Hit(new Point(140, 2), gripSize, 7, 14, true) == ResizeEdge.None,
             "Title movement and folded height must remain independently accessible.");
 
-        var visibility = new DesktopVisibility();
-        Require(visibility.Observe(0, true, false, false), "Desktop should show grids immediately.");
-        Require(visibility.Observe(180, false, false, false) && visibility.Observe(620, false, false, false) &&
-            visibility.Observe(720, true, false, false), "A short focus interruption must not flicker.");
-        Require(visibility.Observe(1200, false, false, true) && visibility.Observe(3200, false, false, true),
-            "A pending display configuration should retain the last visible gridded layout.");
-        Require(visibility.Observe(3300, false, false, false) && !visibility.Observe(4300, false, false, false),
-            "Switching to another app should hide the desktop after the grace period.");
-        Require(visibility.Observe(4310, false, true, false) && visibility.Observe(4330, true, false, false),
-            "A drag or return to the desktop should show grids without waiting.");
-
         var transition = new DisplayTransition();
         Require(transition.CanSave(single, single, false), "Stable topology should be writable.");
         Require(!transition.CanSave(single, single, true), "Unprocessed Windows display notifications must block saves.");

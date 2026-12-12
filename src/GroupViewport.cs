@@ -23,6 +23,18 @@ internal struct GroupViewport
     }
 
     internal int TotalHeight { get { return ((Count + Columns - 1) / Columns) * CellHeight; } }
+
+    // Keep the saved panel size and column count. Where the last visible row
+    // would be cut through its caption, share the available height across rows.
+    internal static int CompactPitch(int available, int preferred, int rows)
+    {
+        if (rows < 1 || available < preferred) return preferred;
+        int whole = available / preferred;
+        if (rows <= whole) return preferred;
+        int fit = available / (whole + 1);
+        if (available % preferred >= preferred * .43 && fit >= preferred * .81) return fit;
+        return Math.Min(available / whole, preferred + preferred / 6);
+    }
     internal int First { get { return Math.Min(Count, (Offset / CellHeight) * Columns); } }
     internal int End
     {

@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal sealed class Glass : IDisposable
@@ -14,6 +15,7 @@ internal sealed class Glass : IDisposable
     private readonly Display[] displays;
     private readonly Rectangle span;
     private readonly Func<Rectangle, Rectangle, Bitmap> readTexture;
+    private Task<Bitmap> primaryTexture;
     private int cachedBlur = -1;
     private bool disposed;
     internal static readonly Color BaseColor = Color.FromArgb(61, 77, 94);
@@ -47,6 +49,15 @@ internal sealed class Glass : IDisposable
         return Math.Max(1, 255 - (int)Math.Round(255 * transparency / 100d * liveShare));
     }
 
+    // Topology orders the primary screen first. Decode it while WinForms builds the
+    // tray and group windows. Only the UI thread ever touches the bitmap caches.
+    internal void PrefetchPrimary()
+    {
+        if (disposed || displays.Length == 0 || primaryTexture != null || originals.Count != 0) return;
+        var display = displays[0].Bounds;
+        primaryTexture = Task.Run(() => readTexture(display, span));
+    }
+
     internal Bitmap Texture(Rectangle display, int blur)
     {
         if (disposed) return null;
@@ -56,7 +67,17 @@ internal sealed class Glass : IDisposable
             // Desktop Wallpaper COM can dispatch another WM_PAINT while reading the picture.
             // Nested paints use the already-filled material color until this read completes.
             originals.Add(display, null);
-            try { original = readTexture(display, span); }
+            try
+            {
+                if (primaryTexture != null && display == displays[0].Bounds)
+                {
+                    var pending = primaryTexture;
+                    primaryTexture = null;
+                    try { original = pending.GetAwaiter().GetResult(); }
+                    catch (ExternalException) { original = readTexture(display, span); }
+                }
+                else original = readTexture(display, span);
+            }
             catch { originals.Remove(display); throw; }
             if (disposed)
             {
@@ -66,12 +87,14 @@ internal sealed class Glass : IDisposable
             originals[display] = original;
         }
         if (original == null) return null;
+        // The desktop uses the original while groups use the blurred image.
+        // Reading the original should not discard the groups' prepared surfaces.
+        if (blur == 0 || (original.Width == 1 && original.Height == 1)) return original;
         if (cachedBlur != blur)
         {
             Clear(surfaces);
             cachedBlur = blur;
         }
-        if (blur == 0 || (original.Width == 1 && original.Height == 1)) return original;
         if (!surfaces.TryGetValue(display, out texture))
         {
             texture = BlurWallpaper(original, display, display, 2, Color.Black, blur);
@@ -102,6 +125,14 @@ internal sealed class Glass : IDisposable
                     Bitmap background = Texture(display.Bounds, settings.Blur);
                     if (background == null) continue;
                     var v = display.Bounds;
+                    // A full display at native resolution already has its final
+                    // wallpaper pixels. No tint, resampling or alpha conversion.
+                    if (wallpaperOnly && settings.Transparency == 100 && settings.Blur == 0 &&
+                        overlap == v && background.Size == v.Size)
+                    {
+                        graphics.DrawImageUnscaled(background, v.X - screenBounds.X, v.Y - screenBounds.Y);
+                        continue;
+                    }
                     float xScale = (float)background.Width / v.Width, yScale = (float)background.Height / v.Height;
                     var sample = new RectangleF((overlap.X - v.X) * xScale, (overlap.Y - v.Y) * yScale,
                         overlap.Width * xScale, overlap.Height * yScale);
@@ -149,6 +180,14 @@ internal sealed class Glass : IDisposable
     public void Dispose()
     {
         disposed = true;
+        if (primaryTexture != null)
+        {
+            primaryTexture.ContinueWith(task => {
+                if (task.IsFaulted) System.Diagnostics.Trace.WriteLine(task.Exception);
+                else if (!task.IsCanceled && task.Result != null) task.Result.Dispose();
+            }, TaskScheduler.Default);
+            primaryTexture = null;
+        }
         Clear(surfaces);
         Clear(originals);
     }

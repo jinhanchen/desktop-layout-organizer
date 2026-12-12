@@ -14,6 +14,7 @@ internal sealed class GroupWindow : Form
     private bool placing, pointerInside, hoverTitle, showingInDesktopOrder;
     internal Group Group { get { return item.Group; } }
     private readonly Dictionary<string, Bitmap> icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> requestedIconPixels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
     private readonly WeakReference<GroupWindow> iconOwner;
     private int hoverItem = -1, hoverAction = -1, dropIndex = -1;
     private readonly ItemHover hoverFade;
@@ -23,8 +24,9 @@ internal sealed class GroupWindow : Form
     private int edgeScroll;
     private readonly Timer scrollTimer = new Timer { Interval = 15 };
     private string armedPath;
+    internal string SelectedPath { get; private set; }
     private Point itemStart;
-    private readonly ToolTip toolTip = new ToolTip();
+    private readonly ToolTip toolTip = new ToolTip { ShowAlways = true, InitialDelay = 550, ReshowDelay = 120 };
     private bool moving, perPixel = true;
     private ResizeEdge resizeEdges, hoverResizeEdge;
     private bool Resizing { get { return resizeEdges != ResizeEdge.None; } }
@@ -39,6 +41,9 @@ internal sealed class GroupWindow : Form
     private Point dragStart;
     private Rectangle original;
     private ContextMenuStrip menu;
+    private const int BadgeAction = 3;
+    private bool badgePressed;
+    private Point badgeDown;
     private bool highContrast;
     private Color TitleInk { get { return highContrast ? SystemColors.WindowText : Color.FromArgb(244, 248, 253); } }
     private Color ItemInk { get { return highContrast ? SystemColors.WindowText : Color.FromArgb(240, 245, 251); } }
@@ -114,15 +119,9 @@ internal sealed class GroupWindow : Form
 
     private void SetFonts(int dpi)
     {
-        heading = new Font("Microsoft YaHei UI", 15 * dpi / 96f, FontStyle.Bold, GraphicsUnit.Pixel);
-        label = new Font("Microsoft YaHei UI", 12 * dpi / 96f, FontStyle.Regular, GraphicsUnit.Pixel);
+        heading = new Font("Microsoft YaHei UI", 14 * dpi / 96f, FontStyle.Bold, GraphicsUnit.Pixel);
+        label = new Font("Microsoft YaHei UI", (item.Group.Compact ? 11.5f : 12f) * dpi / 96f, FontStyle.Regular, GraphicsUnit.Pixel);
         caption = new Font("Microsoft YaHei UI", 11 * dpi / 96f, FontStyle.Regular, GraphicsUnit.Pixel);
-    }
-
-    protected override void OnHandleCreated(EventArgs e)
-    {
-        base.OnHandleCreated(e);
-        Glass.RoundWindow(Handle);
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
@@ -180,7 +179,15 @@ internal sealed class GroupWindow : Form
             Math.Max(0, ClientSize.Height - top - Px(item.Group.Compact ? 5 : 10)));
         bool list = item.Group.ListDisplay;
         int cellHeight = list ? ListIcon + Px(10) : Px(item.Icon + (item.Group.Compact ? 36 : 41));
-        return new GroupViewport(area, Px(item.Icon + (item.Group.Compact ? 32 : 44)), cellHeight,
+        int cellWidth = Px(item.Icon + (item.Group.Compact ? 32 : 44));
+        if (!list && item.Group.Compact)
+        {
+            int columns = Math.Max(1, area.Width / cellWidth);
+            int rows = (item.Group.Paths.Count + columns - 1) / columns;
+            if (columns > 1) cellWidth = Math.Min(area.Width / columns, cellWidth + Px(12));
+            cellHeight = GroupViewport.CompactPitch(area.Height, cellHeight, rows);
+        }
+        return new GroupViewport(area, cellWidth, cellHeight,
             item.Group.Paths.Count, list, scrollOffset);
     }
 
@@ -222,60 +229,53 @@ internal sealed class GroupWindow : Form
         return new Rectangle(Width - Px(9 + (3 - action) * 24), top, size, size);
     }
 
+    private Rectangle BadgeBounds()
+    {
+        int height = item.Collapsed ? Height : Px(Header - 2);
+        int side = Px(item.Group.Compact ? 21 : 24);
+        return new Rectangle(Px(10), (height - side) / 2, side, side);
+    }
+
     private int ActionAt(Point point)
     {
+        if (BadgeBounds().Contains(point)) return BadgeAction;
         for (int action = 0; action < 3; action++)
             if (ActionBounds(action).Contains(point)) return action;
         return -1;
     }
 
-    private void DrawActions(Graphics graphics)
+    private bool ActionVisible(int action)
     {
-        using (var ink = new Pen(SecondaryInk, Math.Max(1, Px(1))))
-        using (var dots = new SolidBrush(SecondaryInk))
-        using (var highlight = new SolidBrush(Color.FromArgb(38, TitleInk)))
+        return pointerInside || action == 2 || (action == 0 && item.Collapsed) || (action == 1 && IsLocked);
+    }
+
+    private void DrawActions(Graphics graphics, int header)
+    {
+        for (int action = 0; action < 3; action++)
         {
-            for (int action = 0; action < 3; action++)
+            if (!ActionVisible(action)) continue;
+            var hit = ActionBounds(action);
+            int side = Px(action == 2 ? 16 : 15);
+            int x = hit.Left + hit.Width / 2, y = header / 2;
+            bool hot = action == hoverAction;
+            if (hot)
             {
-                if (!pointerInside && action != 2 && !(action == 0 && item.Collapsed) && !(action == 1 && IsLocked)) continue;
-                var box = ActionBounds(action);
-                if (action == hoverAction) graphics.FillRectangle(highlight, box);
-                int x = box.Left + box.Width / 2;
-                int y = box.Top + box.Height / 2;
-                if (action == 0)
-                {
-                    int direction = item.Collapsed ? 1 : -1;
-                    graphics.DrawLines(ink, new[] { new Point(x - Px(4), y - direction * Px(2)),
-                        new Point(x, y + direction * Px(2)), new Point(x + Px(4), y - direction * Px(2)) });
-                }
-                else if (action == 1)
-                {
-                    graphics.DrawRectangle(ink, x - Px(4), y, Px(8), Px(6));
-                    int shackleX = x - Px(IsLocked ? 3 : 1);
-                    graphics.DrawArc(ink, shackleX, y - Px(5), Px(6), Px(8), 180, 180);
-                }
-                else
-                {
-                    int dot = Math.Max(2, Px(2));
-                    for (int i = -1; i <= 1; i++)
-                        graphics.FillEllipse(dots, x + i * Px(4) - dot / 2, y - dot / 2, dot, dot);
-                }
+                var surface = new Rectangle(x - hit.Width / 2, y - hit.Height / 2, hit.Width, hit.Height);
+                using (var shape = ItemHover.RoundedRectangle(surface, Px(7)))
+                using (var fill = new SolidBrush(highContrast ? SystemColors.Highlight : Color.FromArgb(42, Color.White)))
+                    graphics.FillPath(fill, shape);
             }
+            string key = action == 0 ? (item.Collapsed ? "expand" : "collapse") :
+                action == 1 ? (IsLocked ? "locked" : "unlocked") : "more";
+            Color ink = !hot ? SecondaryInk : highContrast ? SystemColors.HighlightText : TitleInk;
+            GroupGlyphs.Draw(graphics, new Rectangle(x - side / 2, y - side / 2, side, side), key, ink);
         }
     }
 
     private GraphicsPath RoundedBox(int inset)
     {
-        var outline = new GraphicsPath();
-        int right = Width - inset - 1, bottom = Height - inset - 1;
-        int diameter = Math.Min(Px(20), Math.Min(right - inset, bottom - inset));
-        if (diameter <= 1) return outline;
-        outline.AddArc(inset, inset, diameter, diameter, 180, 90);
-        outline.AddArc(right - diameter, inset, diameter, diameter, 270, 90);
-        outline.AddArc(right - diameter, bottom - diameter, diameter, diameter, 0, 90);
-        outline.AddArc(inset, bottom - diameter, diameter, diameter, 90, 90);
-        outline.CloseFigure();
-        return outline;
+        return ItemHover.RoundedRectangle(new RectangleF(inset, inset,
+            Width - 1 - 2 * inset, Height - 1 - 2 * inset), Px(14));
     }
 
     private void DrawText(Graphics graphics, string text, Font font, Rectangle bounds, Color color,
@@ -288,15 +288,14 @@ internal sealed class GroupWindow : Form
             FormatFlags = (flags & TextFormatFlags.WordBreak) == 0 ? StringFormatFlags.NoWrap : StringFormatFlags.LineLimit })
         using (var brush = new SolidBrush(color))
         {
+            if (item.Group.Compact && (font == heading || font == label))
+                format.FormatFlags |= StringFormatFlags.FitBlackBox;
             if (!highContrast)
             {
                 var shadowBounds = bounds;
-                int offset = Math.Max(1, Px(1));
-                using (var shadow = new SolidBrush(Color.FromArgb(196, 20, 25, 32)))
+                using (var shadow = new SolidBrush(Color.FromArgb(140, 5, 10, 22)))
                 {
-                    shadowBounds.Offset(0, -offset);
-                    graphics.DrawString(text, font, shadow, shadowBounds, format);
-                    shadowBounds.Offset(offset, offset * 2);
+                    shadowBounds.Offset(0, 1);
                     graphics.DrawString(text, font, shadow, shadowBounds, format);
                 }
             }
@@ -336,6 +335,8 @@ internal sealed class GroupWindow : Form
     internal void RefreshPanel()
     {
         if (Disposing || IsDisposed) return;
+        if (SelectedPath != null && (item.Collapsed || !item.Group.Paths.Contains(SelectedPath)))
+            SelectedPath = null;
         ResetScrollMode();
         if (!item.Collapsed)
         {
@@ -356,7 +357,7 @@ internal sealed class GroupWindow : Form
                 frame = surface != null && surface.Dimensions == Size ? surface : new LayerSurface(Size);
                 Func<bool> stillCurrent = () => !IsDisposed && !Disposing && IsHandleCreated &&
                     Visible && Handle == destination && Bounds == bounds;
-                bool presented = frame.Present(destination, graphics => PaintPanel(graphics, true), stillCurrent);
+                bool presented = frame.Present(destination, graphics => PaintPanel(graphics, true), stillCurrent, Px(14));
                 if (!stillCurrent()) return;
                 if (presented)
                 {
@@ -377,6 +378,7 @@ internal sealed class GroupWindow : Form
                 perPixel = false;
                 HasPresentedLayer = false;
                 LayerSurface.Disable(Handle);
+                Glass.RoundWindow(Handle);
             }
             finally
             {
@@ -416,39 +418,44 @@ internal sealed class GroupWindow : Form
         paintedFrostRevision = context.FrostRevision;
         highContrast = SystemInformation.HighContrast;
         Color accent = context.GroupAccent(item.Group);
-        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        graphics.SmoothingMode = SmoothingMode.None;
         graphics.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-        using (var shape = RoundedBox(0))
+        int titleHeight = item.Collapsed ? Height : Px(Header - 2);
+        context.PaintGlass(graphics, Bounds, translucent, accent);
+        if (IsDisposed || Disposing) return;
+        if (!HasPresentedLayer && !item.Collapsed) context.GroupIcons.TakeReady(this, iconOwner);
+        if (!highContrast) GroupGlyphs.Shade(graphics, ClientRectangle, titleHeight, context.GroupTransparency);
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        if (dragPoint.HasValue || highContrast)
         {
-            if (translucent && shape.PointCount > 0) graphics.SetClip(shape);
-            context.PaintGlass(graphics, Bounds, translucent, accent);
-            if (IsDisposed || Disposing) return;
-            if (translucent) graphics.ResetClip();
+            using (var outline = RoundedBox(1))
+            using (var stroke = new Pen(highContrast ? TitleInk : Color.FromArgb(218, 229, 237, 255),
+                dragPoint.HasValue ? Px(2) : 1))
+                if (outline.PointCount > 0) graphics.DrawPath(stroke, outline);
         }
-        using (var outline = RoundedBox(1))
-        using (var stroke = new Pen(Color.FromArgb(93, 226, 235, 248)))
-            if (outline.PointCount > 0) graphics.DrawPath(stroke, outline);
-        int titleHeight = Px(Header - 4);
-        int badgeSide = Px(item.Group.Compact ? 20 : 23);
-        var badge = new Rectangle(Px(11), (titleHeight - badgeSide) / 2, badgeSide, badgeSide);
+        var badge = BadgeBounds();
+        if (hoverAction == BadgeAction || badgePressed)
+        {
+            using (var ring = ItemHover.RoundedRectangle(Rectangle.Inflate(badge, Px(2), Px(2)), Px(8)))
+            using (var edge = new Pen(highContrast ? TitleInk : Color.FromArgb(badgePressed ? 220 : 140, TitleInk), Px(1)))
+                graphics.DrawPath(edge, ring);
+        }
         AppearanceStyle.DrawBadge(graphics, badge, AppearanceStyle.EffectiveSymbol(item.Group), accent, highContrast);
-        int titleLeft = badge.Right + Px(6);
+        int titleLeft = badge.Right + Px(7);
+        int firstAction = ActionVisible(0) ? 0 : ActionVisible(1) ? 1 : 2;
         DrawText(graphics, item.Group.Name, heading,
-            new Rectangle(titleLeft, 0, Math.Max(1, ActionBounds(0).Left - titleLeft - Px(3)), titleHeight), TitleInk,
+            new Rectangle(titleLeft, 0, Math.Max(1, ActionBounds(firstAction).Left - titleLeft - Px(3)), titleHeight), TitleInk,
             TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        DrawActions(graphics);
+        DrawActions(graphics, titleHeight);
         PaintResizeEdge(graphics);
         if (item.Collapsed) return;
-        using (var divider = new Pen(Color.FromArgb(47, 224, 236, 252)))
-            graphics.DrawLine(divider, 1, Px(Header - 6), Width - 2, Px(Header - 6));
+        using (var divider = new Pen(highContrast ? TitleInk : Color.FromArgb(34, 225, 236, 255)))
+            graphics.DrawLine(divider, Px(11), titleHeight, Width - Px(11), titleHeight);
 
         int count = item.Group.Paths.Count;
         if (count == 0 && dropIndex < 0)
         {
-            DrawText(graphics, "拖入文件、文件夹或快捷方式", caption,
-                new Rectangle(Px(12), Px(Header), Math.Max(1, Width - Px(24)),
-                Math.Max(1, Height - Px(Header + 12))), SecondaryInk,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+            PaintEmpty(graphics, false);
             return;
         }
 
@@ -467,23 +474,57 @@ internal sealed class GroupWindow : Form
         if (viewport.MaximumOffset > 0)
         {
             int track = viewport.Area.Height;
-            int thumb = Math.Min(track, Math.Max(Px(8), (int)((long)track * track / viewport.TotalHeight)));
+            int thumb = Math.Min(track, Math.Max(Px(14), (int)((long)track * track / viewport.TotalHeight)));
             int offset = (int)((long)(track - thumb) * viewport.Offset / viewport.MaximumOffset);
-            using (var shade = new SolidBrush(Color.FromArgb(pointerInside ? 156 : 94, TitleInk)))
-                graphics.FillRectangle(shade, Width - Px(6), viewport.Area.Top + offset, Math.Max(1, Px(2)), thumb);
+            int width = Math.Max(2, Px(pointerInside ? 3 : 2));
+            using (var bar = ItemHover.RoundedRectangle(new Rectangle(Width - Px(4) - width, viewport.Area.Top + offset,
+                width, thumb), width / 2f))
+            using (var shade = new SolidBrush(highContrast ? TitleInk : Color.FromArgb(pointerInside ? 153 : 59, TitleInk)))
+                graphics.FillPath(shade, bar);
         }
+    }
+
+    private void PaintEmpty(Graphics graphics, bool dropping)
+    {
+        var area = ItemViewport().Area;
+        if (area.Width < Px(24) || area.Height < Px(18)) return;
+        int center = area.Top + area.Height / 2;
+        bool roomy = area.Height >= Px(70);
+        if (roomy)
+            GroupGlyphs.Draw(graphics, new Rectangle(Width / 2 - Px(13), center - Px(25), Px(26), Px(26)),
+                "folder", dropping || highContrast ? TitleInk : Color.FromArgb(148, SecondaryInk));
+        DrawText(graphics, dropping ? "松开即可添加" : "拖入文件或快捷方式", caption,
+            new Rectangle(area.Left, center + (roomy ? Px(3) : -Px(13)), area.Width, Px(26)),
+            dropping ? TitleInk : SecondaryInk, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
     }
 
     private void PaintItem(Graphics graphics, Rectangle cell, int index)
     {
         string path = item.Group.Paths[index];
-        if (index == hoverItem && !dragPoint.HasValue)
+        bool selected = SelectedPath == path;
+        if (selected || (index == hoverItem && !dragPoint.HasValue))
         {
             var highlight = Rectangle.Inflate(cell, -Px(2), -Px(1));
-            if (!item.Group.ListDisplay) highlight = ItemHover.CenteredSquare(highlight);
-            ItemHover.Paint(graphics, highlight, item.Display.Dpi / 96f, hoverFade.Strength,
-                true, false, highContrast);
+            if (selected)
+            {
+                using (var shape = ItemHover.RoundedRectangle(highlight, Px(8)))
+                using (var fill = new SolidBrush(highContrast ? SystemColors.Highlight :
+                    Color.FromArgb(92, SystemColors.Highlight)))
+                using (var edge = new Pen(highContrast ? SystemColors.HighlightText :
+                    Color.FromArgb(154, 174, 215, 255), 1))
+                {
+                    graphics.FillPath(fill, shape);
+                    graphics.DrawPath(edge, shape);
+                }
+            }
+            else
+            {
+                if (!item.Group.ListDisplay) highlight = ItemHover.CenteredSquare(highlight);
+                ItemHover.Paint(graphics, highlight, item.Display.Dpi / 96f, hoverFade.Strength,
+                    true, false, highContrast);
+            }
         }
+        Color ink = selected && highContrast ? SystemColors.HighlightText : ItemInk;
         if (item.Group.ListDisplay)
         {
             int side = Math.Min(ListIcon, Math.Max(1, cell.Width - Px(10)));
@@ -492,16 +533,19 @@ internal sealed class GroupWindow : Form
             int nameLeft = left + side + Px(9);
             DrawText(graphics, Organizer.ItemName(path), label,
                 new Rectangle(nameLeft, cell.Top, Math.Max(1, cell.Right - nameLeft - Px(5)), cell.Height),
-                ItemInk, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                ink, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             return;
         }
 
-        int iconSide = Math.Max(1, Math.Min(Px(item.Icon), cell.Width));
+        bool compact = item.Group.Compact;
+        int iconSide = GridIconSide(cell);
+        int inset = compact ? Math.Max(Px(2), (cell.Height - iconSide - Px(31)) / 2) : 0;
         DrawItemIcon(graphics, path, new Rectangle(cell.Left + (cell.Width - iconSide) / 2,
-            cell.Top, iconSide, iconSide));
-        var textArea = new Rectangle(cell.Left + Px(3), cell.Top + Px(item.Icon + 5),
-            Math.Max(1, cell.Width - Px(6)), Px(31));
-        DrawText(graphics, Organizer.ItemName(path), label, textArea, ItemInk,
+            cell.Top + inset, iconSide, iconSide));
+        int pad = Px(compact ? 1 : 3);
+        var textArea = new Rectangle(cell.Left + pad, cell.Top + inset + iconSide + Px(compact ? 2 : 5),
+            Math.Max(1, cell.Width - pad * 2), Px(31));
+        DrawText(graphics, Organizer.ItemName(path), label, textArea, ink,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -509,8 +553,7 @@ internal sealed class GroupWindow : Form
     {
         if (viewport.Count == 0)
         {
-            DrawText(graphics, "放到这里", caption, viewport.Area, TitleInk,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            PaintEmpty(graphics, true);
             return;
         }
         int boundary = Math.Max(viewport.First, Math.Min(dropIndex, viewport.End));
@@ -531,24 +574,69 @@ internal sealed class GroupWindow : Form
         }
     }
 
-    private Bitmap GetIcon(string path)
+    private int GridIconSide(Rectangle cell)
     {
-        Bitmap icon;
-        if (icons.TryGetValue(path, out icon)) return icon ?? defaultIcon;
-        if (path.StartsWith(@"\") || context.GroupIcons.TryRequest(iconOwner, path)) icons[path] = null;
-        return defaultIcon;
+        int side = Math.Max(1, Math.Min(Px(item.Icon), cell.Width));
+        return item.Group.Compact ? Math.Min(side, Math.Max(1, cell.Height - Px(34))) : side;
     }
 
-    internal void AcceptIcon(string path, Bitmap icon) { icons[path] = icon; }
+    internal void QueueVisibleIcons()
+    {
+        if (item.Collapsed) return;
+        var view = ItemViewport();
+        if (view.Area.Width <= 0 || view.Area.Height <= 0) return;
+        int pixels = item.Group.ListDisplay ? Math.Min(ListIcon, Math.Max(1, view.CellWidth - Px(10))) :
+            GridIconSide(view.Cell(0));
+        for (int i = view.First; i < view.End; i++) GetIcon(item.Group.Paths[i], pixels);
+    }
+
+    private Bitmap GetIcon(string path, int pixels)
+    {
+        Bitmap icon;
+        icons.TryGetValue(path, out icon);
+        int requested;
+        if ((!requestedIconPixels.TryGetValue(path, out requested) || requested != pixels) &&
+            !path.StartsWith(@"\") && context.GroupIcons.TryRequest(iconOwner, path, pixels))
+            requestedIconPixels[path] = pixels;
+        return icon ?? defaultIcon;
+    }
+
+    internal bool AcceptIcon(string path, int pixels, Bitmap icon)
+    {
+        if (icon == null) return false;
+        int requested;
+        if (!requestedIconPixels.TryGetValue(path, out requested) || requested != pixels)
+        {
+            icon.Dispose();
+            return false;
+        }
+        Bitmap previous;
+        if (icons.TryGetValue(path, out previous)) previous.Dispose();
+        icons[path] = icon;
+        return true;
+    }
 
     private void DrawItemIcon(Graphics graphics, string path, Rectangle slot)
     {
-        var icon = GetIcon(path);
+        // While resizing use the cached artwork instead of queuing intermediate sizes.
+        Bitmap icon;
+        if (!Resizing || !icons.TryGetValue(path, out icon)) icon = GetIcon(path, slot.Width);
         double scale = Math.Min((double)slot.Width / icon.Width, (double)slot.Height / icon.Height);
         int width = Math.Max(1, (int)Math.Round(icon.Width * scale));
         int height = Math.Max(1, (int)Math.Round(icon.Height * scale));
-        graphics.DrawImage(icon, slot.Left + (slot.Width - width) / 2,
-            slot.Top + (slot.Height - height) / 2, width, height);
+        int left = slot.Left + (slot.Width - width) / 2, top = slot.Top + (slot.Height - height) / 2;
+        if (width == icon.Width && height == icon.Height)
+            graphics.DrawImageUnscaled(icon, left, top);
+        else
+        {
+            var interpolation = graphics.InterpolationMode;
+            var pixelOffset = graphics.PixelOffsetMode;
+            graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            graphics.DrawImage(icon, new Rectangle(left, top, width, height), 0, 0, icon.Width, icon.Height, GraphicsUnit.Pixel);
+            graphics.PixelOffsetMode = pixelOffset;
+            graphics.InterpolationMode = interpolation;
+        }
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -556,7 +644,8 @@ internal sealed class GroupWindow : Form
         base.OnMouseWheel(e);
         if (item.Collapsed || e.Delta == 0) return;
         var viewport = ItemViewport();
-        double target = viewport.Clamp(scrollTarget - e.Delta * (double)Px(56) / 120);
+        int step = item.Group.Compact && !item.Group.ListDisplay ? viewport.CellHeight : Px(56);
+        double target = viewport.Clamp(scrollTarget - e.Delta * (double)step / 120);
         if (target == scrollTarget) return;
         scrollTarget = target;
         scrollTimer.Start();
@@ -570,15 +659,15 @@ internal sealed class GroupWindow : Form
     private void PaintResizeEdge(Graphics graphics)
     {
         if (!pointerInside || IsLocked) return;
-        var edge = Resizing ? resizeEdges : ResizeHit(PointToClient(Cursor.Position));
+        var edge = Resizing ? resizeEdges : hoverResizeEdge;
         if (edge == ResizeEdge.None) return;
-        int inset = Px(3), ends = Px(10);
+        int inset = 0, ends = Px(14);
         using (var pen = new Pen(Color.FromArgb(120, 194, 212, 234)))
         {
             if ((edge & ResizeEdge.Left) != 0) graphics.DrawLine(pen, inset, ends, inset, Height - ends);
-            if ((edge & ResizeEdge.Right) != 0) graphics.DrawLine(pen, Width - inset, ends, Width - inset, Height - ends);
+            if ((edge & ResizeEdge.Right) != 0) graphics.DrawLine(pen, Width - 1, ends, Width - 1, Height - ends);
             if ((edge & ResizeEdge.Top) != 0) graphics.DrawLine(pen, ends, inset, Width - ends, inset);
-            if ((edge & ResizeEdge.Bottom) != 0) graphics.DrawLine(pen, ends, Height - inset, Width - ends, Height - inset);
+            if ((edge & ResizeEdge.Bottom) != 0) graphics.DrawLine(pen, ends, Height - 1, Width - ends, Height - 1);
         }
     }
 
@@ -603,15 +692,35 @@ internal sealed class GroupWindow : Form
         return item.Collapsed ? -1 : ItemViewport().Hit(point);
     }
 
+    internal void SetSelection(string path)
+    {
+        if (SelectedPath == path) return;
+        SelectedPath = path;
+        RefreshPanel();
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button == MouseButtons.Right)
         {
-            if (!moving && !Resizing && armedPath == null) ShowMenu(e.Location);
+            // Match Explorer: open on release, and stop the row scrolling under the pointer.
+            if (!moving && !Resizing && armedPath == null)
+            {
+                scrollTimer.Stop();
+                scrollTarget = scrollOffset;
+            }
             return;
         }
         if (e.Button != MouseButtons.Left) return;
+        if (BadgeBounds().Contains(e.Location))
+        {
+            badgePressed = true;
+            badgeDown = e.Location;
+            Capture = true;
+            RefreshPanel();
+            return;
+        }
         var grip = ResizeHit(e.Location);
         switch (grip == ResizeEdge.None ? ActionAt(e.Location) : -1)
         {
@@ -622,11 +731,15 @@ internal sealed class GroupWindow : Form
         int index = grip == ResizeEdge.None ? ItemAt(e.Location) : -1;
         if (index >= 0)
         {
+            scrollTimer.Stop();
+            scrollTarget = scrollOffset;
             armedPath = item.Group.Paths[index];
             itemStart = e.Location;
             Capture = true;
+            context.SelectGroupItem(this, armedPath);
             return;
         }
+        if (grip == ResizeEdge.None) context.SelectGroupItem(null, null);
         if (IsLocked) return;
         moving = grip == ResizeEdge.None && e.Y < Px(Header - 4);
         resizeEdges = grip;
@@ -652,6 +765,16 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (badgePressed && e.Button == MouseButtons.Left)
+        {
+            if (InsideDragThreshold(badgeDown, e.Location)) return;
+            badgePressed = false;
+            if (IsLocked) { Capture = false; RefreshPanel(); return; }
+            moving = true;
+            context.BeginDrag();
+            dragStart = PointToScreen(badgeDown);
+            original = Bounds;
+        }
         if (moving || Resizing)
         {
             var delta = new Size(Cursor.Position.X - dragStart.X, Cursor.Position.Y - dragStart.Y);
@@ -664,14 +787,17 @@ internal sealed class GroupWindow : Form
         }
         if (UpdateHover(e.Location)) RefreshPanel();
         if (armedPath == null || e.Button != MouseButtons.Left) return;
-        Size threshold = SystemInformation.DragSize;
-        var deadZone = new Rectangle(itemStart.X - threshold.Width / 2, itemStart.Y - threshold.Height / 2,
-            threshold.Width, threshold.Height);
-        if (deadZone.Contains(e.Location)) return;
+        if (InsideDragThreshold(itemStart, e.Location)) return;
         string path = armedPath;
         armedPath = null;
         Capture = false;
         if (item.Group.Paths.Contains(path)) context.StartItemDrag(this, item.Group, path);
+    }
+
+    private static bool InsideDragThreshold(Point start, Point point)
+    {
+        var size = SystemInformation.DragSize;
+        return new Rectangle(start.X - size.Width / 2, start.Y - size.Height / 2, size.Width, size.Height).Contains(point);
     }
 
     private void SetDragBounds(Rectangle bounds)
@@ -685,12 +811,13 @@ internal sealed class GroupWindow : Form
 
     private bool UpdateHover(Point point)
     {
-        int action = ActionAt(point), index = ItemAt(point);
-        bool title = action < 0 && point.Y < Px(Header - 4);
-        var grip = ResizeHit(point);
+        var grip = BadgeBounds().Contains(point) ? ResizeEdge.None : ResizeHit(point);
+        int action = grip == ResizeEdge.None ? ActionAt(point) : -1;
+        int index = grip == ResizeEdge.None ? ItemAt(point) : -1;
+        bool title = grip == ResizeEdge.None && action < 0 && point.Y < Px(Header - 4);
         bool edgeChanged = hoverResizeEdge != grip;
         hoverResizeEdge = grip;
-        Cursor = ResizeCursor(grip) ?? (action >= 0 || index >= 0 ? Cursors.Hand : Cursors.Default);
+        Cursor = ResizeCursor(grip) ?? (action >= 0 ? Cursors.Hand : Cursors.Default);
         if (action == hoverAction && index == hoverItem && title == hoverTitle) return edgeChanged;
 
         hoverAction = action;
@@ -700,7 +827,8 @@ internal sealed class GroupWindow : Form
             hoverFade.Change(index >= 0, (long)Width * Height <= 320000 && !scrollTimer.Enabled);
         hoverItem = index;
         hoverTitle = title;
-        string hint = index >= 0 ? Organizer.ItemName(item.Group.Paths[index]) :
+        string hint = index >= 0 ? item.Group.Paths[index] :
+            action == BadgeAction ? "更换图标" :
             action == 0 ? (item.Collapsed ? "展开分组" : "折叠分组") :
             action == 1 ? (context.LayoutLocked ? "已全局锁定，托盘菜单可解除" :
                 item.Group.Locked ? "解锁此格子" : "锁定此格子") : action == 2 ? "分组菜单" : title ? item.Group.Name : "";
@@ -724,6 +852,7 @@ internal sealed class GroupWindow : Form
         hoverItem = hoverAction = -1;
         hoverResizeEdge = ResizeEdge.None;
         hoverTitle = false;
+        toolTip.SetToolTip(this, "");
         Cursor = Cursors.Default;
         RefreshPanel();
     }
@@ -731,6 +860,21 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (badgePressed && e.Button == MouseButtons.Left)
+        {
+            badgePressed = false;
+            Capture = false;
+            RefreshPanel();
+            var badge = BadgeBounds();
+            if (badge.Contains(e.Location)) ShowSymbolMenu(badge);
+            return;
+        }
+        if (e.Button == MouseButtons.Right && ClientRectangle.Contains(e.Location) &&
+            !moving && !Resizing && armedPath == null)
+        {
+            ShowMenu(e.Location);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
         if (armedPath != null)
         {
@@ -753,6 +897,7 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
+        if (!Capture && badgePressed) { badgePressed = false; RefreshPanel(); }
         if (!Capture) armedPath = null;
         if (Capture || (!moving && !Resizing)) return;
         moving = false;
@@ -856,14 +1001,36 @@ internal sealed class GroupWindow : Form
         if (paths != null) context.AddPaths(item.Group, paths, insert);
     }
 
+    private void ShowSymbolMenu(Rectangle badge)
+    {
+        toolTip.Hide(this);
+        if (menu != null) menu.Dispose();
+        var group = item.Group;
+        menu = SettingsWindow.CreateSymbolMenu(group, label, Px(20), key =>
+            context.SetGroupAppearance(group, key, group.AccentColor, this));
+        menu.Show(this, new Point(badge.Left, badge.Bottom + Px(4)));
+    }
+
     private void ShowMenu(Point location)
     {
-        int index = ItemAt(location);
+        int index = ResizeHit(location) == ResizeEdge.None ? ItemAt(location) : -1;
+        if (index >= 0) context.SelectGroupItem(this, item.Group.Paths[index]);
         if (menu != null) menu.Dispose();
         menu = new ContextMenuStrip();
+        if (index >= 0)
+        {
+            string path = item.Group.Paths[index];
+            menu.Items.Add("打开", null, delegate { Organizer.OpenPath(path); });
+            menu.Items.Add("复制路径", null, delegate {
+                try { Clipboard.SetText(path); }
+                catch (ExternalException) { System.Media.SystemSounds.Beep.Play(); }
+            });
+            menu.Items.Add("从分组移除此引用", null, delegate { context.RemovePath(item.Group, path); });
+            menu.Items.Add(new ToolStripSeparator());
+        }
         menu.Items.Add("添加文件或快捷方式…", null, delegate { context.AddFiles(item.Group); });
         menu.Items.Add("添加文件夹…", null, delegate { context.AddFolder(item.Group); });
-        menu.Items.Add("重命名…", null, delegate { context.Rename(item.Group); });
+        menu.Items.Add("重命名分组…", null, delegate { context.Rename(item.Group); });
         menu.Items.Add(item.Collapsed ? "展开分组" : "折叠分组", null, delegate { ToggleCollapsed(); });
         menu.Items.Add(item.Group.Locked ? "解锁此格子" : "锁定此格子", null, delegate { context.ToggleGroupLock(item.Group); });
         menu.Items.Add("新建分组…", null, delegate { context.AddGroup(); });
@@ -884,11 +1051,7 @@ internal sealed class GroupWindow : Form
                 delegate { context.SetIcon(item, icon); }) { Checked = item.Icon == icon });
         }
         menu.Items.Add(size);
-        if (index >= 0)
-        {
-            string path = item.Group.Paths[index];
-            menu.Items.Add("从分组移除此引用", null, delegate { context.RemovePath(item.Group, path); });
-        }
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("删除分组…", null, delegate { context.RemoveGroup(item.Group); });
         menu.Show(this, location);
     }

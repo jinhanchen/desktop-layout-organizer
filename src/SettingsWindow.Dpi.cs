@@ -137,6 +137,8 @@ internal sealed partial class SettingsWindow
             RefreshCatalogImageSize(icons, 24);
             RefreshCatalogImageSize(largeIcons, 44);
         });
+        UpdateCaptionGeometry();
+        UpgradeCatalogResolution();
         SizeNavigation();
         SizeGallery();
         savedLayouts.FitHeight();
@@ -186,5 +188,23 @@ internal sealed partial class SettingsWindow
         images.Images.Clear();
         images.ImageSize = new Size(side, side);
         foreach (var source in catalogImages) images.Images.Add(source);
+    }
+
+    private void UpgradeCatalogResolution()
+    {
+        // Keep the larger source when the window moves back to a lower-DPI screen.
+        int physicalPixels = largeIcons.ImageSize.Width;
+        if (physicalPixels <= catalogPixels) return;
+        catalogPixels = physicalPixels;
+        foreach (var section in galleryCards.Sections)
+            foreach (var entry in section.Items)
+                entry.Icon = GetCatalogIcon(entry.Path, entry);
+        foreach (ListViewItem row in items.Items)
+        {
+            var path = row.Tag as string;
+            if (path == null) continue;
+            row.ImageIndex = GetCatalogIcon(path, null);
+            if (waitingIcons.ContainsKey(path)) pendingRows[path] = row;
+        }
     }
 }

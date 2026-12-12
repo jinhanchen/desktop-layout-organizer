@@ -69,6 +69,9 @@ internal static class AppearanceDeliveryChecks
             try
             {
                 if (modal == null) throw new Exception("No visible group editor");
+                Assert(FrameQa.Children(modal).OfType<Button>().Count(b => b.Visible &&
+                    (b.AccessibleName == "应用" || b.Text == "应用")) == 1,
+                    "Apply has a unique accessible name distinct from all symbol choices");
                 if (inherit) Button(modal, "跟随默认").PerformClick();
                 else
                 {

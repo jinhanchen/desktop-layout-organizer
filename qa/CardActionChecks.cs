@@ -67,7 +67,9 @@ internal static class CardActionChecks
                     Find(view, group, "更换图标").DoDefaultAction();
                     Application.DoEvents();
                     var menu = (ContextMenuStrip)view.GetType().GetField("symbolMenu", PrivateField).GetValue(view);
-                    check(menu.Visible && menu.Items.Count == 9, "nine built-in choices are available on card " + index);
+                    check(menu.Visible && menu.Items.Count == 15 && menu.Items[0].Text == "自动" &&
+                        menu.Items.Cast<ToolStripMenuItem>().All(m => m.Image != null),
+                        "automatic and fourteen manual icons are available on card " + index);
                     menu.Items.Cast<ToolStripMenuItem>().Single(m => m.Text == "星标").PerformClick();
                     menu.Close();
                     Application.DoEvents();

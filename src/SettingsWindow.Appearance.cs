@@ -213,7 +213,8 @@ internal sealed partial class SettingsWindow
             content.Controls.Add(preview, 0, 0);
             Label symbolName, tintName;
             content.Controls.Add(ChoiceHeading("标题图标", out symbolName), 0, 1);
-            var symbols = ChoiceGrid(3, 3);
+            const int symbolColumns = 5;
+            var symbols = ChoiceGrid(symbolColumns, 3);
             content.Controls.Add(symbols, 0, 2);
             content.Controls.Add(ChoiceHeading("格子主题色", out tintName), 0, 3);
             var tints = new TintPalette(this, true, AppearanceStyle.EffectiveColor(settings, null));
@@ -238,10 +239,10 @@ internal sealed partial class SettingsWindow
             {
                 string key = keys[i];
                 var choice = ChoiceButton(names[i]);
-                choice.Symbol = key.Length == 0 ? AppearanceStyle.EffectiveSymbol(null) : key;
+                choice.Symbol = key.Length == 0 ? AppearanceStyle.AutomaticSymbol(draft.Name) : key;
                 choice.Click += delegate { draft.Symbol = key; refresh(); };
                 symbolButtons.Add(choice);
-                symbols.Controls.Add(choice, i % 3, i / 3);
+                symbols.Controls.Add(choice, i % symbolColumns, i / symbolColumns);
             }
             tints.Changed += delegate { draft.AccentColor = tints.Value; refresh(); };
             tints.Value = draft.AccentColor;
@@ -471,11 +472,13 @@ internal sealed partial class SettingsWindow
                 }
                 int w = Math.Min((int)(254 * scale), Width * 3 / 4), h = Math.Min((int)(78 * scale), Height * 4 / 5);
                 var card = new Rectangle((Width - w) / 2, (Height - h) / 2, w, h);
-                using (var shape = RoundRect(card, 8 * scale))
+                using (var shape = RoundRect(card, 14 * scale))
                 {
                     g.SetClip(shape, CombineMode.Intersect);
                     Glass.PaintSample(g, ClientRectangle, texture, settings, tint);
-                    using (var line = new Pen(Color.FromArgb(115, Color.White))) g.DrawPath(line, shape);
+                    if (!SystemInformation.HighContrast) GroupGlyphs.Shade(g, card, card.Height / 2, settings.Transparency);
+                    if (SystemInformation.HighContrast)
+                        using (var line = new Pen(SystemColors.WindowText)) g.DrawPath(line, shape);
                 }
                 int pad = (int)(12 * scale), header = card.Height / 2, glyph = Math.Min((int)(23 * scale), header - 2);
                 var icon = new Rectangle(card.X + pad, card.Y + (header - glyph) / 2, glyph, glyph);

@@ -38,7 +38,6 @@ internal sealed partial class Organizer : ApplicationContext
     private GridGuideWindow verticalGuide, horizontalGuide;
     private IList<PlacedGroup> layout = new List<PlacedGroup>();
     private readonly DisplayTransition transition = new DisplayTransition();
-    private readonly DesktopVisibility visibility = new DesktopVisibility();
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private Topology active;
     private long nextDisplayRead, wallpaperRefreshAt, foregroundUntil;
@@ -75,6 +74,13 @@ internal sealed partial class Organizer : ApplicationContext
         this.file = file;
         this.data = data;
         this.activation = activation;
+        var initial = Platform.ReadTopology();
+        if (initial.Displays.Length > 0 && data.Groups.Count > 0 &&
+            data.Appearance.Transparency > 0 && !SystemInformation.HighContrast)
+        {
+            material = new Glass(initial.Displays);
+            material.PrefetchPrimary();
+        }
         if (file != null)
         {
             foreach (var folder in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory })
@@ -86,7 +92,22 @@ internal sealed partial class Organizer : ApplicationContext
             desktopMarquee = new DesktopMarquee(desktopFilter);
             iconRefresh = new DesktopIconRefresh(delegate { SyncDesktopIcons(true); });
             iconAudit = new DesktopIconAudit(DesktopView.Connect, iconRefresh.Schedule);
+            // Start the same inventory request used by the first desktop frame while
+            // the UI thread is creating group windows. Never wait on Explorer here.
+            if (quietStart && DesktopLayerEnabled && initial.Displays.Length > 0 &&
+                Platform.DesktopIconWindow(Platform.DesktopHost()) != IntPtr.Zero)
+                desktopInventory.Request(null);
         }
+        // Start the visible groups and their Shell requests before building the tray.
+        timer = new UiTimer { Interval = 180 };
+        timer.Tick += delegate { Tick(); };
+        pages = new ToolStripMenuItem("布局页面");
+        forceItem = new ToolStripMenuItem("临时置顶格子（8 秒）", null, delegate {
+            long now = clock.ElapsedMilliseconds;
+            foregroundUntil = foregroundUntil > now ? 0 : now + 8000;
+            RefreshVisibility();
+        });
+        if (initial.Displays.Length > 0) SetTopology(initial);
         trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("显示桌面格子", null, delegate { foregroundUntil = 0; RefreshVisibility(); });
         trayMenu.Items.Add("打开管理面板…", null, delegate { Open(); });
@@ -95,14 +116,9 @@ internal sealed partial class Organizer : ApplicationContext
         var lockItem = new ToolStripMenuItem("锁定格子位置和尺寸", null, delegate { ToggleLock(); });
         trayMenu.Opening += delegate { lockItem.Checked = data.LayoutLocked; };
         trayMenu.Items.Add(lockItem);
+        if (file != null) AddDesktopLayerMenu();
         trayMenu.Items.Add("查找项目…", null, delegate { SearchItems(); });
-        forceItem = new ToolStripMenuItem("临时置顶格子（8 秒）", null, delegate {
-            long now = clock.ElapsedMilliseconds;
-            foregroundUntil = foregroundUntil > now ? 0 : now + 8000;
-            RefreshVisibility();
-        });
         trayMenu.Items.Add(forceItem);
-        pages = new ToolStripMenuItem("布局页面");
         trayMenu.Items.Add(pages);
         trayMenu.Items.Add("保存布局…", null, delegate {
             var saved = SaveCurrent(manager);
@@ -121,13 +137,6 @@ internal sealed partial class Organizer : ApplicationContext
         tray = new NotifyIcon { Text = "多屏桌面整理器", Icon = trayIcon ?? SystemIcons.Application,
             ContextMenuStrip = trayMenu, Visible = true };
         tray.DoubleClick += delegate { Open(); };
-        timer = new UiTimer { Interval = 180 };
-        timer.Tick += delegate { Tick(); };
-        var initial = Platform.ReadTopology();
-        if (initial.Displays.Length > 0)
-        {
-            SetTopology(initial);
-        }
         if (file != null && !quietStart) Open();
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -253,6 +262,11 @@ internal sealed partial class Organizer : ApplicationContext
             desktopFilter.ViewChanged();
         }
         if (dragging || desktopMarquee.IsTracking) return;
+        if (DesktopLayerEnabled)
+        {
+            UpdateDesktopLayer(clock.ElapsedMilliseconds);
+            return;
+        }
         syncingDesktopIcons = true;
         try
         {
@@ -280,6 +294,7 @@ internal sealed partial class Organizer : ApplicationContext
 
     private void SetTopology(Topology topology)
     {
+        bool initialMaterial = active == null && material != null;
         bool changed = active == null || active.ProfileKey != topology.ProfileKey;
         active = topology;
         if (changed)
@@ -289,7 +304,7 @@ internal sealed partial class Organizer : ApplicationContext
             var draft = CurrentDraft;
             page = draft == null ? ProfilePage(LayoutKey) : draft.Page;
         }
-        ResetMaterial();
+        if (!initialMaterial) ResetMaterial();
         Reflow();
     }
 
@@ -356,6 +371,7 @@ internal sealed partial class Organizer : ApplicationContext
                 {
                     window = new GroupWindow(this, found);
                     created.Add(window);
+                    window.QueueVisibleIcons();
                 }
                 next.Add(window);
             }
@@ -385,12 +401,13 @@ internal sealed partial class Organizer : ApplicationContext
         IntPtr desktop = Platform.DesktopHost();
         var nextIconWindow = Platform.DesktopIconWindow(desktop);
         iconWindowMissingSince = nextIconWindow == IntPtr.Zero ? iconWindowMissingSince ?? now : (long?)null;
-        if (iconRefresh != null) iconRefresh.Watch(data.HideGroupedIcons ? nextIconWindow : IntPtr.Zero);
-        if (nextIconWindow != iconWindow)
+        if (iconRefresh != null) iconRefresh.Watch((data.HideGroupedIcons || DesktopLayerEnabled) ? nextIconWindow : IntPtr.Zero);
+        bool iconWindowChanged = nextIconWindow != iconWindow;
+        if (iconWindowChanged)
         {
+            CloseDesktopLayer();
             iconWindow = nextIconWindow;
             nextIconCheck = 0;
-            if (iconRefresh != null && iconWindow != IntPtr.Zero) SyncDesktopIcons(true);
         }
         if (iconWindow != IntPtr.Zero && !switching)
         {
@@ -401,27 +418,35 @@ internal sealed partial class Organizer : ApplicationContext
                 foreach (var window in windows) window.RefreshPanel();
             }
         }
+        // Keep Explorer usable until the filtered desktop has actually painted.
+        // Loading shell icons and the wallpaper can proceed while the groups are hidden.
+        if (DesktopLayerEnabled && !wallpaperOnly && !DesktopLayerReady)
+        {
+            if (!switching && iconWindow != IntPtr.Zero && (iconWindowChanged || now >= nextIconCheck))
+                SyncDesktopIcons(iconWindowChanged);
+            return;
+        }
         foreach (var window in windows)
             if (window.TopMost != foreground) window.TopMost = foreground;
         if (foreground)
         {
             foreach (var window in windows)
                 if (!window.Visible) window.Show();
-            return;
         }
-
-        var handles = windows.Select(window => window.Handle).ToArray();
-        bool pinned = desktop != IntPtr.Zero && Platform.KeepAboveDesktop(desktop, handles);
-        bool visible = visibility.Observe(now, pinned || desktop == IntPtr.Zero ||
-            Platform.DesktopOrOrganizerIsForeground(), dragging, !pinned && switching);
-        // Explorer can replace its desktop host. Keep the old frame behind applications
-        // until the new host can anchor it, including while dragging or changing screens.
-        bool show = pinned || (visible && Platform.KeepAtBottom(handles));
-        foreach (var window in windows)
+        else
         {
-            if (show && !window.Visible) window.ShowInDesktopOrder();
-            else if (!show && window.Visible) window.Hide();
+            var handles = windows.Select(window => window.Handle).ToArray();
+            // While Explorer replaces or raises its host, keep the same windows behind
+            // all apps and let the next tick re-anchor them without a focus-based hide.
+            bool placed = (desktop != IntPtr.Zero && Platform.KeepAboveDesktop(desktop, handles)) ||
+                Platform.KeepAtBottom(handles);
+            foreach (var window in windows)
+            {
+                if (placed && !window.Visible) window.ShowInDesktopOrder();
+                else if (!placed && window.Visible) window.Hide();
+            }
         }
+        if (iconWindowChanged && iconRefresh != null && iconWindow != IntPtr.Zero) SyncDesktopIcons(true);
     }
 
     private bool Write(Action rollback = null, IWin32Window owner = null)
@@ -474,7 +499,7 @@ internal sealed partial class Organizer : ApplicationContext
     {
         try
         {
-            using (var view = DesktopView.Connect()) return view.Items(view.ListCount());
+            using (var view = DesktopView.Connect()) return view.Inventory();
         }
         catch (COMException) { return null; }
         catch (RuntimeBinderException) { return null; }
@@ -933,6 +958,7 @@ internal sealed partial class Organizer : ApplicationContext
             if (source != null) source.Paths = sourceBefore.ToList();
             if (target != null) target.Paths = targetBefore.ToList();
         }, owner)) return false;
+        if (source == null && DesktopLayerReady) desktopLayer.ExcludeGroupedItems(target.Paths);
         RefreshItems(source, target);
         nextIconCheck = 0;
         return true;
@@ -978,6 +1004,7 @@ internal sealed partial class Organizer : ApplicationContext
             path => !assigned.Contains(path) && (File.Exists(path) || Directory.Exists(path)))) return;
         if (WriteMembership(Enumerable.Empty<string>(), () => group.Paths = previous, null))
         {
+            if (DesktopLayerReady) desktopLayer.ExcludeGroupedItems(group.Paths);
             nextIconCheck = 0;
             RefreshItems(group);
         }
@@ -1140,6 +1167,7 @@ internal sealed partial class Organizer : ApplicationContext
                 pendingScreenRestore = null;
             }
             timer.Dispose();
+            CloseDesktopLayer();
             if (verticalGuide != null) verticalGuide.Dispose();
             if (horizontalGuide != null) horizontalGuide.Dispose();
             if (manager != null) manager.Dispose();
@@ -1149,6 +1177,7 @@ internal sealed partial class Organizer : ApplicationContext
             if (desktopFilter != null) desktopFilter.Dispose();
             foreach (var window in windows) window.Dispose();
             GroupIcons.Dispose();
+            desktopIcons.Dispose();
             tray.Visible = false;
             tray.Dispose();
             trayMenu.Dispose();

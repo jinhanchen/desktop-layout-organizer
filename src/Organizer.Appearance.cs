@@ -4,6 +4,7 @@ using System.Windows.Forms;
 internal sealed partial class Organizer
 {
     public AppearanceSettings Appearance { get { return data.Appearance.Copy(); } }
+    internal int GroupTransparency { get { return data.Appearance.Transparency; } }
 
     internal Color GroupAccent(Group group)
     {

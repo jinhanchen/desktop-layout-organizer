@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -74,18 +73,16 @@ internal static class Platform
     private static extern IntPtr GetShellWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr window, StringBuilder name, int capacity);
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string name, string caption);
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-
-    private static readonly int CurrentProcess = Process.GetCurrentProcess().Id;
 
     public static Topology ReadTopology()
     {
@@ -133,7 +130,7 @@ internal static class Platform
         return IntPtr.Zero;
     }
 
-    private static IntPtr DesktopViewWindow(IntPtr desktop)
+    internal static IntPtr DesktopViewWindow(IntPtr desktop)
     {
         return desktop == IntPtr.Zero ? IntPtr.Zero :
             FindWindowEx(desktop, IntPtr.Zero, "SHELLDLL_DefView", null);
@@ -157,23 +154,17 @@ internal static class Platform
 
     public static bool KeepAboveDesktop(IntPtr desktop, IList<IntPtr> windows)
     {
-        const uint previous = 3;
-        const int exStyle = -20, topmost = 8;
         const uint noMove = 2, noSize = 1, noActivate = 16, noOwnerOrder = 512;
         if (windows.Count == 0) return true;
-        if (!IsWindowVisible(desktop)) return false;
+        if (!IsOnScreen(desktop)) return false;
         var groups = new HashSet<IntPtr>(windows);
-        if (HasVisibleAppBelow(desktop, groups)) return false;
-        var after = GetWindow(desktop, previous);
-        int alreadyPlaced = 0;
-        while (alreadyPlaced < windows.Count && groups.Contains(after))
-        {
-            alreadyPlaced++;
-            after = GetWindow(after, previous);
-        }
-        if (alreadyPlaced == windows.Count) return true;
-        if (after != IntPtr.Zero && (GetWindowLong(after, exStyle) & topmost) != 0)
-            after = IntPtr.Zero; // HWND_TOP in this case is the top of the non-topmost band.
+        var foreground = GetForegroundWindow();
+        if (HasVisibleAppBelow(desktop, groups, foreground)) return false;
+        IntPtr after;
+        int alreadyPlaced;
+        if (!ScanDesktopBand(desktop, groups, out after, out alreadyPlaced)) return false;
+        if (alreadyPlaced == groups.Count) return true;
+        after = DesktopInsertionPoint(desktop, after, groups);
         bool placed = true;
         foreach (var window in windows)
         {
@@ -182,18 +173,58 @@ internal static class Platform
             else placed = false;
         }
         if (!placed || DesktopHost() != desktop) return false;
-        after = desktop;
-        for (int index = 0; index < windows.Count; index++)
+        foreground = GetForegroundWindow();
+        return IsOnScreen(desktop) && !HasVisibleAppBelow(desktop, groups, foreground) &&
+            ScanDesktopBand(desktop, groups, out after, out alreadyPlaced) && alreadyPlaced == groups.Count;
+    }
+
+    private static IntPtr DesktopInsertionPoint(IntPtr desktop, IntPtr boundary, HashSet<IntPtr> groups)
+    {
+        const int extendedStyle = -20, topmost = 8;
+        if (boundary != IntPtr.Zero && (GetWindowLong(boundary, extendedStyle) & topmost) == 0)
+            return boundary;
+
+        // Show Desktop can raise Explorer above HWND_TOP for ordinary windows.
+        // A non-topmost sibling owned by the same shell gives a precise insertion
+        // point between the desktop and any visible windows ahead of it.
+        uint shellProcess;
+        GetWindowThreadProcessId(desktop, out shellProcess);
+        const uint previous = 3;
+        var candidate = GetWindow(desktop, previous);
+        for (int count = 0; candidate != IntPtr.Zero && candidate != boundary && count < 4096;
+            count++, candidate = GetWindow(candidate, previous))
         {
-            after = GetWindow(after, previous);
-            if (!groups.Remove(after)) return false;
+            if (groups.Contains(candidate) || (GetWindowLong(candidate, extendedStyle) & topmost) != 0) continue;
+            uint process;
+            if (GetWindowThreadProcessId(candidate, out process) != 0 && process == shellProcess) return candidate;
         }
-        return true;
+        return IntPtr.Zero;
+    }
+
+    private static bool ScanDesktopBand(IntPtr desktop, HashSet<IntPtr> groups,
+        out IntPtr anchor, out int placed)
+    {
+        // Skip hidden or offscreen windows, including inactive shell hosts.
+        // Visible tools above the desktop still belong in front of the grids.
+        const uint previous = 3;
+        anchor = desktop;
+        placed = 0;
+        for (int count = 0; count < 4096; count++)
+        {
+            anchor = GetWindow(anchor, previous);
+            if (anchor == IntPtr.Zero) return true;
+            if (groups.Contains(anchor))
+            {
+                if (++placed == groups.Count) return true;
+            }
+            else if (IsOnScreen(anchor)) return true;
+        }
+        return false;
     }
 
     // A replacement WorkerW may already contain DefView before Explorer has lowered
     // it behind applications. Inserting grids there would put them above those apps.
-    private static bool HasVisibleAppBelow(IntPtr desktop, HashSet<IntPtr> groups)
+    private static bool HasVisibleAppBelow(IntPtr desktop, HashSet<IntPtr> groups, IntPtr foreground)
     {
         const uint next = 2; // GW_HWNDNEXT
         var window = GetWindow(desktop, next);
@@ -201,21 +232,43 @@ internal static class Platform
         var name = new StringBuilder(80);
         for (int count = 0; window != IntPtr.Zero && count < 4096; count++, window = GetWindow(window, next))
         {
-            if (groups.Contains(window) || !IsWindowVisible(window) || IsIconic(window)) continue;
-            Rect rect;
-            if (!GetWindowRect(window, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top ||
-                MonitorFromWindow(window, 0) == IntPtr.Zero) continue;
+            if (groups.Contains(window) || !IsApplicationLayer(window, foreground)) continue;
             GetClassName(window, name, name.Capacity);
             switch (name.ToString())
             {
                 case "WorkerW": case "Progman": case "Shell_TrayWnd": case "Shell_SecondaryTrayWnd":
                     continue;
             }
-            int cloaked;
-            if (DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) == 0 && cloaked != 0) continue;
             return true;
         }
         return window != IntPtr.Zero;
+    }
+
+    private static bool IsApplicationLayer(IntPtr window, IntPtr foreground)
+    {
+        if (!IsOnScreen(window)) return false;
+        const int extendedStyle = -20, noActivate = 0x08000000, toolWindow = 0x00000080;
+        int style = GetWindowLong(window, extendedStyle);
+        // While showing the desktop, Explorer can leave IME toolbars and click-through
+        // application helpers below it. Ignore these only when they cannot take focus.
+        return window == foreground || (style & noActivate) == 0 ||
+            ((style & toolWindow) == 0 && !IsClickThroughOverlay(style));
+    }
+
+    private static bool IsClickThroughOverlay(int style)
+    {
+        const int mask = 0x08000000 | LayerSurface.LayeredStyle | 0x00000020; // WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+        return (style & mask) == mask;
+    }
+
+    private static bool IsOnScreen(IntPtr window)
+    {
+        if (!IsWindowVisible(window) || IsIconic(window)) return false;
+        Rect rect;
+        if (!GetWindowRect(window, out rect) || rect.Right <= rect.Left || rect.Bottom <= rect.Top ||
+            MonitorFromWindow(window, 0) == IntPtr.Zero) return false;
+        int cloaked;
+        return DwmGetWindowAttribute(window, 14, out cloaked, sizeof(int)) != 0 || cloaked == 0;
     }
 
     internal static bool KeepAtBottom(IList<IntPtr> windows)
@@ -233,26 +286,6 @@ internal static class Platform
         return true;
     }
 
-    public static bool DesktopOrOrganizerIsForeground()
-    {
-        IntPtr foreground = GetForegroundWindow();
-        IntPtr desktop = GetShellWindow();
-        if (foreground == IntPtr.Zero || foreground == desktop) return true;
-        uint process;
-        uint thread = GetWindowThreadProcessId(foreground, out process);
-        if (process == CurrentProcess) return true;
-        var name = new StringBuilder(80);
-        GetClassName(foreground, name, name.Capacity);
-        var windowClass = name.ToString();
-        if (windowClass == "Progman" || windowClass == "WorkerW" || windowClass == "SHELLDLL_DefView")
-            return true;
-        // The modern desktop context menu is an ownerless XAML popup on the desktop UI thread.
-        if (windowClass != "XamlExplorerHostIslandWindow_WASDK" && windowClass != "#32768") return false;
-        if (desktop == IntPtr.Zero || thread == 0) return false;
-        uint desktopProcess;
-        uint desktopThread = GetWindowThreadProcessId(desktop, out desktopProcess);
-        return thread == desktopThread && process == desktopProcess;
-    }
 }
 
 internal static class ShellIcons
@@ -269,15 +302,282 @@ internal static class ShellIcons
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr SHGetFileInfo(string path, uint attributes, out FileInfo info, uint size, uint flags);
+    [DllImport("shell32.dll", EntryPoint = "SHGetFileInfoW")]
+    private static extern IntPtr SHGetPidlFileInfo(IntPtr pidl, uint attributes, out FileInfo info, uint size, uint flags);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string name, IntPtr bindContext, out IntPtr pidl, uint mask, out uint attributes);
     [DllImport("user32.dll")]
     private static extern bool DestroyIcon(IntPtr icon);
 
-    public static Icon Read(string path)
+    private const uint FileIcon = 0x100, SystemIndex = 0x4000, AddOverlays = 0x20, OverlayIndex = 0x40;
+    private const uint SmallIcon = 0x1, Transparent = 0x1;
+    private const int ExtraLarge = 2, Jumbo = 4, JumboPixels = 256;
+    [ComImport, Guid("46eb5926-582e-4017-9fdf-e8998daa0950"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IImageList
     {
-        FileInfo info;
-        SHGetFileInfo(path, 0, out info, (uint)Marshal.SizeOf(typeof(FileInfo)), 0x100);
-        if (info.Icon == IntPtr.Zero) return null;
-        try { return (Icon)Icon.FromHandle(info.Icon).Clone(); }
-        finally { DestroyIcon(info.Icon); }
+        void _VtblGap1_7(); // IImageList::Add through Remove
+        [PreserveSig] int GetIcon(int index, uint style, out IntPtr icon);
+        void _VtblGap2_20(); // GetImageInfo through GetItemFlags
+        [PreserveSig] int GetOverlayImage(int slot, out int index);
     }
+
+    [DllImport("shell32.dll")]
+    private static extern int SHGetImageList(int kind, ref Guid iid, out IntPtr list);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHDefExtractIcon(string file, int index, uint flags, out IntPtr large, IntPtr small, uint sizes);
+
+    internal const string RecycleBinName = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RecycleBinInfo
+    {
+        public int Size;
+        public long Bytes, Items;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHQueryRecycleBin(string root, ref RecycleBinInfo info);
+
+    internal static bool? RecycleBinHasItems()
+    {
+        var info = new RecycleBinInfo { Size = Marshal.SizeOf(typeof(RecycleBinInfo)) };
+        return SHQueryRecycleBin(null, ref info) < 0 ? (bool?)null : info.Items != 0;
+    }
+
+    private static Bitmap ReadRecycleBinBitmap(string state, int pixels)
+    {
+        const string key = @"CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon";
+        using (var user = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\" + key))
+        using (var system = Microsoft.Win32.Registry.ClassesRoot.OpenSubKey(key))
+        {
+            var location = (user == null ? null : user.GetValue(state) as string) ??
+                (system == null ? null : system.GetValue(state) as string);
+            if (string.IsNullOrEmpty(location))
+                location = System.IO.Path.Combine(Environment.SystemDirectory, "imageres.dll") + (state == "full" ? ",-54" : ",-55");
+            int comma = location.LastIndexOf(',');
+            int index = 0;
+            if (comma >= 0 && int.TryParse(location.Substring(comma + 1), out index))
+                location = location.Substring(0, comma);
+            location = Environment.ExpandEnvironmentVariables(location.Trim().Trim('"'));
+            if (!IsLocalResource(location)) return null;
+            IntPtr icon;
+            SHDefExtractIcon(location, index, 0, out icon, IntPtr.Zero, (uint)pixels);
+            using (var bitmap = TakeBitmap(icon)) return bitmap == null ? null : ScaleBitmap(bitmap, pixels);
+        }
+    }
+
+    internal static Bitmap ReadDesktopBitmap(string key, int pixels)
+    {
+        if (string.IsNullOrEmpty(key)) return null;
+        if (key.StartsWith(RecycleBinName + "|", StringComparison.OrdinalIgnoreCase))
+            return ReadRecycleBinBitmap(key.Substring(RecycleBinName.Length + 1), pixels) ?? ReadDesktopBitmap(RecycleBinName, pixels);
+        if (!key.StartsWith("::", StringComparison.Ordinal) && System.IO.Path.IsPathRooted(key))
+            return ReadBitmap(key, pixels);
+        IntPtr pidl;
+        uint attributes;
+        if (SHParseDisplayName(key, IntPtr.Zero, out pidl, 0, out attributes) < 0 || pidl == IntPtr.Zero)
+            return null;
+        try { return ReadBitmap(null, pixels, pidl); }
+        finally { Marshal.FreeCoTaskMem(pidl); }
+    }
+
+    public static Bitmap ReadBitmap(string path, int pixels)
+    {
+        return ReadBitmap(path, pixels, IntPtr.Zero);
+    }
+
+    private static Bitmap ReadBitmap(string path, int pixels, IntPtr pidl)
+    {
+        if (pidl == IntPtr.Zero && string.IsNullOrEmpty(path)) return null;
+        pixels = Math.Max(1, Math.Min(JumboPixels, pixels));
+        FileInfo info;
+        uint flags = FileIcon | SystemIndex | AddOverlays | OverlayIndex | (pixels <= 16 ? SmallIcon : 0);
+        uint infoSize = (uint)Marshal.SizeOf(typeof(FileInfo));
+        IntPtr result = pidl == IntPtr.Zero ? SHGetFileInfo(path, 0, out info, infoSize, flags) :
+            SHGetPidlFileInfo(pidl, 0, out info, infoSize, flags | 0x0008); // SHGFI_PIDL
+        Bitmap best = TakeBitmap(info.Icon);
+        try
+        {
+            if (result != IntPtr.Zero)
+            {
+                int index = info.Index & 0x00ffffff;
+                int overlay = (int)((uint)info.Index >> 24);
+                uint style = Transparent | (uint)(overlay << 8);
+                if (best == null || best.Width < pixels) Replace(ref best, FromList(ExtraLarge, index, style));
+                if (best == null || best.Width < pixels || pixels > 48)
+                {
+                    var jumbo = FromList(Jumbo, index, style);
+                    try
+                    {
+                        if (jumbo != null && (best == null || !IsPaddedJumbo(jumbo, best.Size)))
+                        { Replace(ref best, jumbo); jumbo = null; }
+                    }
+                    finally { if (jumbo != null) jumbo.Dispose(); }
+                    if (pidl == IntPtr.Zero && (best == null || best.Width < pixels || (pixels > 48 && best.Width < JumboPixels)))
+                        Replace(ref best, FromResource(path, pixels, overlay));
+                }
+            }
+            if (best == null) return null;
+            if (best.Width != pixels || best.Height != pixels) return ScaleBitmap(best, pixels);
+            var exact = best;
+            best = null;
+            return exact;
+        }
+        finally { if (best != null) best.Dispose(); }
+    }
+
+    private static void Replace(ref Bitmap previous, Bitmap next)
+    {
+        if (next == null) return;
+        if (previous != null) previous.Dispose();
+        previous = next;
+    }
+
+    private static Bitmap FromList(int kind, int index, uint style, bool overlayOnly = false)
+    {
+        var iid = typeof(IImageList).GUID;
+        IntPtr pointer;
+        if (SHGetImageList(kind, ref iid, out pointer) < 0 || pointer == IntPtr.Zero) return null;
+        object instance = null;
+        try
+        {
+            // Windows shares each system image list. An independent COM wrapper keeps
+            // one icon worker from releasing the wrapper another worker is still using.
+            instance = Marshal.GetUniqueObjectForIUnknown(pointer);
+            var list = (IImageList)instance;
+            if (overlayOnly && list.GetOverlayImage(index, out index) < 0) return null;
+            IntPtr icon;
+            list.GetIcon(index, style, out icon);
+            return TakeBitmap(icon);
+        }
+        catch (InvalidCastException) { return null; }
+        catch (COMException) { return null; }
+        finally
+        {
+            if (instance != null) Marshal.ReleaseComObject(instance);
+            Marshal.Release(pointer);
+        }
+    }
+
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")] private class ShellLink { }
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        [PreserveSig] int GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int chars, IntPtr data, uint flags);
+        void _VtblGap1_12(); // GetIDList through SetShowCmd
+        [PreserveSig] int GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path, int chars, out int index);
+    }
+
+    private static string ResourcePath(string path, out int index)
+    {
+        index = 0;
+        if (path.EndsWith(".ico", StringComparison.OrdinalIgnoreCase)) return path;
+        FileInfo info;
+        const uint iconLocation = 0x1000;
+        if (SHGetFileInfo(path, 0, out info, (uint)Marshal.SizeOf(typeof(FileInfo)), iconLocation) != IntPtr.Zero &&
+            IsLocalResource(info.Name)) { index = info.Index; return info.Name; }
+        if (path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return path;
+        if (!path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return null;
+        IShellLinkW link = null;
+        try
+        {
+            link = (IShellLinkW)new ShellLink();
+            ((System.Runtime.InteropServices.ComTypes.IPersistFile)link).Load(path, 0);
+            var file = new StringBuilder(32768);
+            if (link.GetIconLocation(file, file.Capacity, out index) >= 0 && file.Length != 0) return file.ToString();
+            file.Length = 0;
+            index = 0;
+            const uint rawPath = 4; // Read the stored target without resolving or launching it.
+            if (link.GetPath(file, file.Capacity, IntPtr.Zero, rawPath) < 0) return null;
+            string target = file.ToString();
+            return target.EndsWith(".ico", StringComparison.OrdinalIgnoreCase) ||
+                target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? target : null;
+        }
+        catch (COMException) { return null; }
+        catch (System.IO.IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        finally { if (link != null) Marshal.ReleaseComObject(link); }
+    }
+
+    private static bool IsLocalResource(string path)
+    {
+        return !string.IsNullOrEmpty(path) && path.Length >= 3 && path[1] == ':' &&
+            (path[2] == '\\' || path[2] == '/');
+    }
+
+    private static Bitmap FromResource(string path, int pixels, int overlay)
+    {
+        int index;
+        string file = ResourcePath(path, out index);
+        if (!IsLocalResource(file)) return null;
+        // A 128-frame icon without a 256 frame can appear as 48 in the Windows image list.
+        // Ask the resource extractor for its largest rendition before the final reduction.
+        IntPtr handle;
+        SHDefExtractIcon(file, index, 0, out handle, IntPtr.Zero, JumboPixels);
+        using (var artwork = TakeBitmap(handle))
+        {
+            if (artwork == null) return null;
+            if (overlay == 0) return ScaleBitmap(artwork, pixels);
+            using (var shellOverlay = FromList(Jumbo, overlay, Transparent, true))
+            {
+                if (shellOverlay == null) return null;
+                using (var graphics = Graphics.FromImage(artwork))
+                    graphics.DrawImage(shellOverlay, new Rectangle(Point.Empty, artwork.Size));
+                return ScaleBitmap(artwork, pixels);
+            }
+        }
+    }
+
+    private static Bitmap TakeBitmap(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return null;
+        try { using (var icon = Icon.FromHandle(handle)) return icon.ToBitmap(); }
+        finally { DestroyIcon(handle); }
+    }
+
+    private static bool IsPaddedJumbo(Bitmap jumbo, Size smaller)
+    {
+        // For legacy icons Windows can put the entire extra-large entry in the upper-left
+        // corner of the jumbo canvas, including its shortcut overlay. Use the smaller entry.
+        if (jumbo.Width <= smaller.Width || jumbo.Height <= smaller.Height) return false;
+        var area = new Rectangle(Point.Empty, jumbo.Size);
+        var bits = jumbo.LockBits(area, System.Drawing.Imaging.ImageLockMode.ReadOnly,
+            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        try
+        {
+            var row = new int[jumbo.Width];
+            for (int y = 0; y < jumbo.Height; y++)
+            {
+                Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), row, 0, row.Length);
+                for (int x = y < smaller.Height ? smaller.Width : 0; x < row.Length; x++)
+                    if ((row[x] & unchecked((int)0xff000000)) != 0) return false;
+            }
+            return true;
+        }
+        finally { jumbo.UnlockBits(bits); }
+    }
+
+    internal static Bitmap ScaleBitmap(Bitmap source, int side)
+    {
+        var output = new Bitmap(side, side, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        try
+        {
+            using (var graphics = Graphics.FromImage(output))
+            using (var edges = new System.Drawing.Imaging.ImageAttributes())
+            {
+                graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                edges.SetWrapMode(System.Drawing.Drawing2D.WrapMode.TileFlipXY);
+                double ratio = (double)side / Math.Max(source.Width, source.Height);
+                int width = Math.Max(1, (int)Math.Round(source.Width * ratio));
+                int height = Math.Max(1, (int)Math.Round(source.Height * ratio));
+                var dest = new Rectangle((side - width) / 2, (side - height) / 2, width, height);
+                graphics.DrawImage(source, dest, 0, 0, source.Width, source.Height, GraphicsUnit.Pixel, edges);
+            }
+            return output;
+        }
+        catch { output.Dispose(); throw; }
+    }
+
 }

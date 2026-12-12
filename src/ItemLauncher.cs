@@ -7,6 +7,21 @@ using System.Windows.Forms;
 
 internal static class ItemLauncher
 {
+    internal static string DesktopTarget(DesktopView.DesktopItem item)
+    {
+        if (!string.IsNullOrEmpty(item.Path)) return item.Path;
+        var name = item.ShellParsingName;
+        return name != null && name.StartsWith("::", StringComparison.Ordinal) ? "shell:" + name : null;
+    }
+
+    internal static void OpenDesktopItem(DesktopView.DesktopItem item)
+    {
+        string target = DesktopTarget(item);
+        if (target == null) return;
+        if (item.Path != null) Open(target);
+        else Open(target, Launch, message => MessageBox.Show(message, "无法打开桌面项目"));
+    }
+
     public static void Open(string path)
     {
         Open(path, Start, message => MessageBox.Show(message, "无法打开项目"));
@@ -31,6 +46,11 @@ internal static class ItemLauncher
     private static void Start(string path)
     {
         if (!File.Exists(path) && !Directory.Exists(path)) throw new IOException("找不到原项目。");
+        Launch(path);
+    }
+
+    private static void Launch(string path)
+    {
         using (Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })) { }
     }
 }

@@ -8,7 +8,8 @@ internal sealed partial class SettingsWindow
 {
     private const int CaptionHit = 2;
     private ChromeDragPanel captionArea;
-    private CaptionButton maximizeButton;
+    private CaptionButton maximizeButton, closeButton;
+    private const int CaptionButtonWidth = 40, CaptionInsetTop = 12, CaptionInsetRight = 13;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WindowPosition
@@ -43,25 +44,80 @@ internal sealed partial class SettingsWindow
 
     private void BuildCaption(FrostedTable root)
     {
-        captionArea = new ChromeDragPanel { Dock = DockStyle.Fill, BackColor = Color.Transparent, Margin = Padding.Empty };
+        captionArea = new ChromeDragPanel { Dock = DockStyle.Fill, BackColor = CaptionBackground,
+            Margin = Padding.Empty };
         foreach (var action in new[] { CaptionAction.Minimize, CaptionAction.Maximize, CaptionAction.Close })
         {
-            var button = new CaptionButton(this, action) { Dock = DockStyle.Right, Width = ScalePixels(44), Margin = Padding.Empty };
+            var button = new CaptionButton(this, action) { Dock = DockStyle.Right, Width = ScalePixels(CaptionButtonWidth), Margin = Padding.Empty };
             captionArea.Controls.Add(button);
             if (action == CaptionAction.Maximize) maximizeButton = button;
+            if (action == CaptionAction.Close) closeButton = button;
         }
         root.Controls.Add(captionArea, 1, 0);
-        SizeChanged += delegate {
-            maximizeButton.AccessibleName = WindowState == FormWindowState.Maximized ? "还原" : "最大化";
-            maximizeButton.Invalidate();
-        };
+        SizeChanged += delegate { UpdateCaptionGeometry(); };
+        UpdateCaptionGeometry();
+    }
+
+    private static Color CaptionBackground
+    {
+        get { return SystemInformation.HighContrast ? SystemColors.Window : Color.Transparent; }
+    }
+
+    protected override void OnSystemColorsChanged(EventArgs e)
+    {
+        base.OnSystemColorsChanged(e);
+        if (captionArea != null) captionArea.BackColor = CaptionBackground;
+    }
+
+    private void UpdateCaptionGeometry()
+    {
+        bool maximized = WindowState == FormWindowState.Maximized;
+        int right = ScalePixels(CaptionInsetRight);
+        // At full size the targets reach the screen edges while the painted faces stay inset.
+        captionArea.Padding = new Padding(0, maximized ? 0 : ScalePixels(CaptionInsetTop),
+            maximized ? 0 : right, ScalePixels(4));
+        closeButton.Width = ScalePixels(CaptionButtonWidth) + (maximized ? right : 0);
+        maximizeButton.AccessibleName = maximized ? "还原" : "最大化";
+        maximizeButton.Invalidate();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr window);
+
+    private void CalculateClientFrame(ref Message message)
+    {
+        // Both forms of WM_NCCALCSIZE begin with the proposed window RECT.
+        int top = Marshal.ReadInt32(message.LParam, sizeof(int));
+        base.WndProc(ref message);
+        // Maximized windows extend their native resize border beyond the work area.
+        if (IsZoomed(message.HWnd) || SystemInformation.HighContrast) return;
+        Marshal.WriteInt32(message.LParam, sizeof(int), top);
+        message.Result = IntPtr.Zero;
+    }
+
+    private int CaptionHitAt(IntPtr coords)
+    {
+        var point = CaptionPoint(coords);
+        if (!IsZoomed(Handle) && !SystemInformation.HighContrast && point.Y < ScalePixels(6))
+        {
+            int corner = ScalePixels(10);
+            if (point.X < corner) return 13; // HTTOPLEFT
+            if (point.X >= ClientSize.Width - corner) return 14; // HTTOPRIGHT
+            return 12; // HTTOP
+        }
+        return CaptionHit;
+    }
+
+    private Point CaptionPoint(IntPtr coords)
+    {
+        long packed = coords.ToInt64();
+        return PointToClient(new Point(unchecked((short)packed), unchecked((short)(packed >> 16))));
     }
 
     private bool InCaption(IntPtr coords)
     {
         if (captionArea == null || !captionArea.IsHandleCreated) return false;
-        long packed = coords.ToInt64();
-        var p = PointToClient(new Point(unchecked((short)packed), unchecked((short)(packed >> 16))));
+        var p = CaptionPoint(coords);
         return p.Y >= 0 && p.Y < captionArea.Bottom && p.X >= 0 && p.X < ClientSize.Width;
     }
 
@@ -110,29 +166,47 @@ internal sealed partial class SettingsWindow
             var g = e.Graphics;
             if (Parent == null) return;
             PaintUnder(this, g, e.ClipRectangle);
-            var ink = Ink;
-            if (hover || (Focused && ShowFocusCues))
-            {
-                var fill = action == CaptionAction.Close ? Color.FromArgb(180, 73, 73) : SelectedPaper;
-                using (var brush = new SolidBrush(fill)) g.FillRectangle(brush, ClientRectangle);
-                if (action == CaptionAction.Close) ink = Color.White;
-            }
-            float scale = window.scaleDpi / 96f, side = 9 * scale;
-            float x = (Width - side) / 2, y = (Height - side) / 2;
+            float scale = window.scaleDpi / 96f;
+            bool focused = Focused && ShowFocusCues;
+            bool active = hover || focused;
+            bool contrast = SystemInformation.HighContrast;
+            bool close = action == CaptionAction.Close;
+            Color ink = contrast ? SystemColors.WindowText : RailText;
+            if (active && !contrast) ink = close ? Color.FromArgb(166, 67, 73) : Accent;
+
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var pen = new Pen(ink, Math.Max(1f, scale)))
+            RectangleF visual = ClientRectangle;
+            if (window.WindowState == FormWindowState.Maximized)
             {
-                if (action == CaptionAction.Minimize) g.DrawLine(pen, x, y + side / 2, x + side, y + side / 2);
-                else if (action == CaptionAction.Close)
-                { g.DrawLine(pen, x, y, x + side, y + side); g.DrawLine(pen, x + side, y, x, y + side); }
+                visual.Y = window.ScalePixels(CaptionInsetTop);
+                visual.Height -= visual.Y;
+                if (close) visual.Width -= window.ScalePixels(CaptionInsetRight);
+            }
+            float side = 10 * scale;
+            float x = visual.Left + (visual.Width - side) * .5f, y = visual.Top + (visual.Height - side) * .5f;
+            using (var pen = new Pen(ink, (active ? 1.65f : 1.3f) * scale) {
+                StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                if (focused)
+                    g.DrawLine(pen, x + scale, y + side + 4 * scale, x + side - scale, y + side + 4 * scale);
+                if (action == CaptionAction.Minimize)
+                    g.DrawLine(pen, x, y + side / 2, x + side, y + side / 2);
+                else if (close)
+                {
+                    g.DrawLine(pen, x + scale, y + scale, x + side - scale, y + side - scale);
+                    g.DrawLine(pen, x + side - scale, y + scale, x + scale, y + side - scale);
+                }
                 else if (window.WindowState == FormWindowState.Maximized)
                 {
-                    float gap = 2 * scale;
-                    g.DrawRectangle(pen, x, y + gap, side - gap, side - gap);
-                    g.DrawLines(pen, new[] { new PointF(x + gap, y + gap), new PointF(x + gap, y),
-                        new PointF(x + side, y), new PointF(x + side, y + side - gap), new PointF(x + side - gap, y + side - gap) });
+                    float gap = 2.5f * scale;
+                    using (var front = RoundRect(new RectangleF(x, y + gap, side - gap, side - gap), scale))
+                        g.DrawPath(pen, front);
+                    g.DrawLines(pen, new[] { new PointF(x + gap, y), new PointF(x + side, y),
+                        new PointF(x + side, y + side - gap) });
                 }
-                else g.DrawRectangle(pen, x, y, side, side);
+                else
+                    using (var box = RoundRect(new RectangleF(x, y, side, side), 1.5f * scale))
+                        g.DrawPath(pen, box);
             }
         }
     }

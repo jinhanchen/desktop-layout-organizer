@@ -11,8 +11,11 @@ internal sealed class GroupIconLoader : IDisposable
     private sealed class Request
     {
         internal WeakReference<GroupWindow> Owner;
+        internal Action<string, Bitmap> DesktopResult;
         internal string Path;
+        internal int Pixels;
         internal Bitmap Image;
+        internal bool Retried;
     }
 
     private const int Capacity = 128;
@@ -20,23 +23,24 @@ internal sealed class GroupIconLoader : IDisposable
     private readonly List<Request> completed = new List<Request>();
     private readonly HashSet<WeakReference<GroupWindow>> deferred = new HashSet<WeakReference<GroupWindow>>();
     private readonly UiTimer timer = new UiTimer { Interval = 32 };
-    private readonly Func<string, Bitmap> read;
+    private readonly Func<string, int, Bitmap> read;
     private Thread worker;
+    private readonly int maxWorkers;
+    private int running;
     private System.Windows.Forms.WindowsFormsSynchronizationContext ui;
     private int outstanding;
     private volatile bool disposed;
 
-    internal GroupIconLoader() : this(delegate(string path) {
-        using (var shell = ShellIcons.Read(path)) return shell == null ? null : shell.ToBitmap();
-    }) { }
+    internal GroupIconLoader() : this(ShellIcons.ReadBitmap, Math.Min(3, Environment.ProcessorCount)) { }
 
-    internal GroupIconLoader(Func<string, Bitmap> read)
+    internal GroupIconLoader(Func<string, int, Bitmap> read, int maxWorkers = 1)
     {
         this.read = read;
+        this.maxWorkers = maxWorkers;
         timer.Tick += delegate { Publish(); };
     }
 
-    internal bool TryRequest(WeakReference<GroupWindow> owner, string path)
+    internal bool TryRequest(WeakReference<GroupWindow> owner, string path, int pixels)
     {
         if (disposed) return false;
         if (outstanding == Capacity)
@@ -44,17 +48,38 @@ internal sealed class GroupIconLoader : IDisposable
             deferred.Add(owner);
             return false;
         }
+        Enqueue(new Request { Owner = owner, Path = path, Pixels = pixels });
+        return true;
+    }
+
+    internal void RequestDesktopBatch(string[] paths, int pixels, Action<string, Bitmap> result)
+    {
+        if (disposed) return;
+        if (paths.Length > Capacity - outstanding) throw new ArgumentOutOfRangeException("paths");
+        foreach (var path in paths)
+            Enqueue(new Request { DesktopResult = result, Path = path, Pixels = pixels });
+    }
+
+    private void Enqueue(Request request)
+    {
         if (worker == null)
         {
             ui = SynchronizationContext.Current as System.Windows.Forms.WindowsFormsSynchronizationContext ??
                 new System.Windows.Forms.WindowsFormsSynchronizationContext();
-            worker = new Thread(Load) { IsBackground = true, Name = "Desktop group icons" };
-            worker.SetApartmentState(ApartmentState.STA);
-            worker.Start();
+            worker = StartWorker();
         }
+        else if (running < maxWorkers && work.Count >= running * 6) StartWorker();
         outstanding++;
-        work.Add(new Request { Owner = owner, Path = path });
-        return true;
+        work.Add(request);
+    }
+
+    private Thread StartWorker()
+    {
+        var thread = new Thread(Load) { IsBackground = true, Name = "Desktop group icons" };
+        thread.SetApartmentState(ApartmentState.STA);
+        Interlocked.Increment(ref running);
+        thread.Start();
+        return thread;
     }
 
     private void Load()
@@ -65,12 +90,17 @@ internal sealed class GroupIconLoader : IDisposable
             {
                 if (disposed) continue;
                 GroupWindow owner;
-                if (request.Owner.TryGetTarget(out owner))
+                bool retry = false;
+                if (request.DesktopResult != null || request.Owner.TryGetTarget(out owner))
                 {
-                    try { request.Image = read(request.Path); }
+                    try
+                    {
+                        request.Image = read(request.Path, request.Pixels);
+                        retry = request.Image == null;
+                    }
                     catch (System.IO.IOException) { }
                     catch (UnauthorizedAccessException) { }
-                    catch (System.Runtime.InteropServices.ExternalException) { }
+                    catch (System.Runtime.InteropServices.ExternalException) { retry = true; }
                     catch (ArgumentException) { }
                     catch (OutOfMemoryException) { } // GDI+ also uses this for invalid icon images.
                 }
@@ -79,20 +109,56 @@ internal sealed class GroupIconLoader : IDisposable
                 {
                     if (!disposed)
                     {
-                        notify = completed.Count == 0;
+                        // A busy Shell may still be initializing its image list. Let
+                        // other icons finish before retrying once. Keep the existing
+                        // outstanding slot and serialize with shutdown.
+                        if (retry && !request.Retried && maxWorkers > 1)
+                        {
+                            request.Retried = true;
+                            if (work.TryAdd(request)) continue;
+                        }
                         completed.Add(request);
+                        notify = completed.Count == 1 || completed.Count == Volatile.Read(ref outstanding);
                     }
                     else if (request.Image != null) request.Image.Dispose();
                 }
                 if (notify)
                 {
-                    try { ui.Post(delegate { if (!disposed) timer.Start(); }, null); }
+                    try { ui.Post(ResultsAvailable, null); }
                     catch (InvalidAsynchronousStateException) { }
                     catch (InvalidOperationException) { }
                 }
             }
         }
-        finally { work.Dispose(); }
+        finally { if (Interlocked.Decrement(ref running) == 0) work.Dispose(); }
+    }
+
+    // A first frame can consume icons already decoded during wallpaper preparation
+    // without waiting for a timer or repainting any other window from inside Paint.
+    internal void TakeReady(GroupWindow window, WeakReference<GroupWindow> owner)
+    {
+        lock (completed)
+        {
+            for (int i = completed.Count - 1; i >= 0; i--)
+            {
+                var result = completed[i];
+                if (result.Owner != owner) continue;
+                completed.RemoveAt(i);
+                outstanding--;
+                window.AcceptIcon(result.Path, result.Pixels, result.Image);
+            }
+        }
+    }
+
+    private void ResultsAvailable(object state)
+    {
+        if (disposed) return;
+        int count;
+        lock (completed) count = completed.Count;
+        // Batch intermediate paints, but never hold the final images for another tick.
+        if (count == 0) return;
+        if (count == outstanding) Publish();
+        else timer.Start();
     }
 
     private void Publish()
@@ -110,11 +176,16 @@ internal sealed class GroupIconLoader : IDisposable
         deferred.Clear();
         foreach (var request in ready)
         {
+            if (request.DesktopResult != null)
+            {
+                using (request.Image)
+                    if (!disposed) request.DesktopResult(request.Path, request.Image);
+                continue;
+            }
             GroupWindow owner;
             if (request.Owner.TryGetTarget(out owner))
             {
-                owner.AcceptIcon(request.Path, request.Image);
-                if (request.Image != null) repaint.Add(request.Owner);
+                if (owner.AcceptIcon(request.Path, request.Pixels, request.Image)) repaint.Add(request.Owner);
             }
             else if (request.Image != null) request.Image.Dispose();
         }

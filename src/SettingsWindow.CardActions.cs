@@ -4,8 +4,32 @@ using System.Windows.Forms;
 
 internal sealed partial class SettingsWindow
 {
-    private static readonly string[] SymbolKeys = { "", "grid", "folder", "star", "work", "code", "music", "game", "layers" };
-    private static readonly string[] SymbolNames = { "默认", "网格", "文件夹", "星标", "工作", "代码", "音乐", "游戏", "图层" };
+    private static readonly string[] SymbolKeys = { "", "grid", "folder", "star", "work", "code", "music", "game", "layers",
+        "spark", "person", "branch", "bot", "apps", "sun" };
+    private static readonly string[] SymbolNames = { "自动", "网格", "文件夹", "星标", "工作", "代码", "音乐", "游戏", "图层",
+        "星芒", "个人", "分支", "机器人", "程序", "太阳" };
+
+    internal static ContextMenuStrip CreateSymbolMenu(Group group, Font font, int side, Action<string> select)
+    {
+        var menu = new ContextMenuStrip { AccessibleName = "更换图标", ShowCheckMargin = true, Font = font,
+            ImageScalingSize = new Size(side, side) };
+        for (int i = 0; i < SymbolKeys.Length; i++)
+        {
+            string key = SymbolKeys[i];
+            var icon = new Bitmap(side, side);
+            using (var g = Graphics.FromImage(icon))
+                AppearanceStyle.DrawBadge(g, new Rectangle(0, 0, side, side),
+                    key.Length == 0 ? AppearanceStyle.AutomaticSymbol(group.Name) : key,
+                    Glass.BaseColor, SystemInformation.HighContrast);
+            var choice = new ToolStripMenuItem(SymbolNames[i], icon) {
+                AccessibleName = SymbolNames[i], Checked = key == group.Symbol
+            };
+            choice.Click += delegate { select(key); };
+            menu.Items.Add(choice);
+            choice.Disposed += delegate { icon.Dispose(); };
+        }
+        return menu;
+    }
 
     private sealed partial class GalleryView
     {
@@ -49,11 +73,8 @@ internal sealed partial class SettingsWindow
                 int side = Px(22);
                 var badge = new Rectangle(box.Left + (box.Width - side) / 2, box.Top + (box.Height - side) / 2, side, side);
                 var tint = owner.organizer.GroupAccent(entry.Group);
-                using (var fill = new SolidBrush(tint))
-                using (var shape = RoundRect(badge, Px(5))) graphics.FillPath(fill, shape);
-                AppearanceStyle.DrawSymbol(graphics, Rectangle.Inflate(badge, -Px(3), -Px(3)),
-                    AppearanceStyle.EffectiveSymbol(entry.Group),
-                    .2126 * tint.R + .7152 * tint.G + .0722 * tint.B > 142 ? Ink : Color.White);
+                AppearanceStyle.DrawBadge(graphics, badge, AppearanceStyle.EffectiveSymbol(entry.Group),
+                    tint, SystemInformation.HighContrast);
                 return;
             }
             if (entry.Action == GalleryAction.Rename)
@@ -104,25 +125,11 @@ internal sealed partial class SettingsWindow
         {
             if (symbolMenu != null) symbolMenu.Dispose();
             EnsureVisible(entry);
-            var menu = new ContextMenuStrip { AccessibleName = "更换图标", ShowCheckMargin = true, Font = Font };
+            var menu = CreateSymbolMenu(entry.Group, Font, Px(20), key => {
+                if (owner.organizer.SetGroupAppearance(entry.Group, key, entry.Group.AccentColor, owner))
+                    Redraw(entry);
+            });
             symbolMenu = menu;
-            int side = Px(18);
-            for (int i = 0; i < SymbolKeys.Length; i++)
-            {
-                string key = SymbolKeys[i];
-                var icon = new Bitmap(side, side);
-                using (var g = Graphics.FromImage(icon))
-                    AppearanceStyle.DrawSymbol(g, new Rectangle(0, 0, side, side), key, SystemColors.MenuText);
-                var choice = new ToolStripMenuItem(SymbolNames[i], icon) {
-                    AccessibleName = SymbolNames[i], Checked = key == entry.Group.Symbol
-                };
-                choice.Click += delegate {
-                    if (owner.organizer.SetGroupAppearance(entry.Group, key, entry.Group.AccentColor, owner))
-                        Redraw(entry);
-                };
-                menu.Items.Add(choice);
-                choice.Disposed += delegate { icon.Dispose(); };
-            }
             menu.Closed += delegate {
                 if (IsHandleCreated && !Disposing && !IsDisposed)
                     BeginInvoke(new Action(menu.Dispose));

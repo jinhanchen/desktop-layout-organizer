@@ -47,11 +47,11 @@ internal sealed class DesktopIconFilter : IDisposable
     private DesktopView.DesktopItem[] previousItems;
     private DesktopView.VisualRow[] previousRows;
     private string arrangedGeometry;
-    private int arrangedCount = -1;
+    private DesktopView.DesktopItem[] arrangedSnapshot;
+    private bool arrangementPending;
     private Point arrangedSpacing;
     private bool shellAutoArrange;
     private string scannedGeometry;
-    private string arrangedItems;
     internal DesktopMarquee.Snapshot SelectionSnapshot { get; private set; }
 
     public void Apply(IEnumerable<string> groupedPaths, long now, Topology arrangement = null,
@@ -89,7 +89,7 @@ internal sealed class DesktopIconFilter : IDisposable
             string.Join(";", (groupBounds ?? new Rectangle[0]).OrderBy(bounds => bounds.Left)
                 .ThenBy(bounds => bounds.Top).ThenBy(bounds => bounds.Width).ThenBy(bounds => bounds.Height));
         bool canAudit = audit != null && nextScan != 0 && !visualMismatchSince.HasValue && !refreshFailureSince.HasValue &&
-            (arrangement == null || shellAutoArrange || arrangedGeometry == geometry);
+            (arrangement == null || shellAutoArrange || (!arrangementPending && arrangedGeometry == geometry));
         if ((now < nextScan || canAudit) && !changed && view != null && scannedGeometry == geometry)
         {
             try
@@ -229,7 +229,7 @@ internal sealed class DesktopIconFilter : IDisposable
             scannedGeometry = geometry;
             visualMismatchSince = staleRows ? visualMismatchSince ?? now : (long?)null;
             retryVisual = visualMismatchSince.HasValue && now - visualMismatchSince.Value < 350;
-            nextScan = retryVisual ? 0 : now + 2500;
+            nextScan = retryVisual ? 0 : now + (arrangementPending ? 900 : 2500);
             refreshFailureSince = null;
         }
         catch (COMException) { Recover(now, holdLastMask, uncertain); }
@@ -311,24 +311,72 @@ internal sealed class DesktopIconFilter : IDisposable
         return true;
     }
 
-    private static Size MeasureFootprint(DesktopView.VisualRow[] visual, DesktopView.DesktopItem[] items,
-        Rectangle desktop, Point spacing)
+    private static DesktopIconLayout.MonitorGrid[] MonitorGrids(Topology topology, Rectangle desktop,
+        Point spacing, Rectangle[] reserved, DesktopView.VisualRow[] rows, DesktopView.DesktopItem[] items)
     {
-        var positions = items.Where(item => item.Position.HasValue && !string.IsNullOrEmpty(item.Name))
-            .GroupBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
-            .Where(group => group.Count() == 1)
-            .ToDictionary(group => group.Key, group => group.First().Position.Value, StringComparer.OrdinalIgnoreCase);
-        int width = Math.Max(1, spacing.X / 2), height = Math.Max(1, spacing.Y / 2);
-        foreach (var row in visual)
+        // GetSpacing describes one desktop view. MSAA item bounds and monitor work areas
+        // are physical pixels. Only compare a monitor with rows anchored on that monitor.
+        var positions = items.Where(i => i.Position.HasValue && !string.IsNullOrEmpty(i.Name))
+            .GroupBy(i => i.Name, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() == 1)
+            .ToDictionary(g => g.Key, g => g.First().Position.Value, StringComparer.OrdinalIgnoreCase);
+        var samples = new List<KeyValuePair<Point, Rectangle>>();
+        foreach (var row in rows)
         {
-            Point position;
-            if (row.Name == null || !positions.TryGetValue(row.Name, out position)) continue;
-            position.Offset(desktop.Location);
-            if (!Rectangle.Inflate(row.Bounds, 8, 8).Contains(position)) continue;
-            width = Math.Max(width, row.Bounds.Right - position.X);
-            height = Math.Max(height, row.Bounds.Bottom - position.Y);
+            Point point;
+            if (row.Name == null || !positions.TryGetValue(row.Name, out point)) continue;
+            point.Offset(desktop.Location);
+            if (Rectangle.Inflate(row.Bounds, 8, 8).Contains(point))
+                samples.Add(new KeyValuePair<Point, Rectangle>(point, row.Bounds));
         }
-        return new Size(width, height);
+
+        // The shell's row width normally equals the native horizontal pitch. Use the
+        // observed pitch to distinguish primary-DPI and 96-DPI views on a mixed-DPI desktop.
+        var displays = topology.Displays;
+        var referenceDpi = displays.Select(d => d.Dpi).Concat(new[] { 96 }).Distinct()
+            .OrderByDescending(dpi => displays.Sum(d => samples.Count(sample => d.Work.Contains(sample.Key) &&
+                Math.Abs(sample.Value.Width - spacing.X * (double)d.Dpi / dpi) <= 1))).First();
+        return displays.Select(display => {
+            var pitch = new Point((int)Math.Round(spacing.X * (double)display.Dpi / referenceDpi),
+                (int)Math.Round(spacing.Y * (double)display.Dpi / referenceDpi));
+            var work = display.Work;
+            var local = samples.Where(sample => work.Contains(sample.Key)).ToArray();
+            // An expanded selection label may extend beyond its native cell temporarily.
+            int width = UsualExtent(local.Select(s => s.Value.Right - s.Key.X), pitch.X);
+            int height = UsualExtent(local.Select(s => s.Value.Bottom - s.Key.Y), pitch.Y);
+            work.Offset(-desktop.X, -desktop.Y);
+            return new DesktopIconLayout.MonitorGrid { Work = work, Spacing = pitch,
+                Footprint = new Size(width, height), NativePitch = true };
+        }).OrderByDescending(grid => reserved.Count(bounds => grid.Work.Contains(
+            new Point(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2)))).ToArray();
+    }
+
+    private static int UsualExtent(IEnumerable<int> extents, int pitch)
+    {
+        var values = extents.Where(value => value > 0).OrderBy(value => value).ToArray();
+        if (values.Length == 0) return Math.Max(1, pitch / 2);
+        int typical = values[(values.Length - 1) / 2];
+        if (values.Length >= 2 && typical > pitch) return typical;
+        return Math.Min(pitch, values[values.Length - 1]);
+    }
+
+    private bool PositionsOnSameScreens(DesktopView.DesktopItem[] items, Rectangle desktop, Topology topology,
+        Rectangle[] reserved)
+    {
+        if (arrangedSnapshot == null || arrangedSnapshot.Length != items.Length) return false;
+        for (int i = 0; i < items.Length; i++)
+        {
+            var before = arrangedSnapshot[i];
+            var after = items[i];
+            if (!before.Position.HasValue || !after.Position.HasValue || before.Path != after.Path || before.Name != after.Name)
+                return false;
+            if (before.Position == after.Position) continue;
+            var was = Point.Add(before.Position.Value, new Size(desktop.Location));
+            var now = Point.Add(after.Position.Value, new Size(desktop.Location));
+            if (!topology.Displays.Any(d => d.Work.Contains(was) && d.Work.Contains(now)) ||
+                ((after.Path == null || !desired.Contains(after.Path)) && reserved.Any(b => b.Contains(after.Position.Value))))
+                return false;
+        }
+        return true;
     }
 
     private DesktopView.DesktopItem[] ArrangeVisibleIcons(Topology topology, string geometry, Rectangle desktop,
@@ -341,22 +389,24 @@ internal sealed class DesktopIconFilter : IDisposable
             if (shellAutoArrange)
             {
                 arrangedGeometry = null;
+                arrangementPending = false;
                 return items;
             }
             var spacing = view.IconSpacing();
-            string identities = string.Join("\n", items.Select(item => item.Path ?? "::" + item.Name)
-                .OrderBy(identity => identity, StringComparer.OrdinalIgnoreCase));
-            if (arrangedGeometry == geometry && arrangedCount == items.Length &&
-                arrangedSpacing == spacing && arrangedItems == identities) return items;
-
-            var work = topology.Displays.Select(display => new Rectangle(display.Work.X - desktop.X,
-                display.Work.Y - desktop.Y, display.Work.Width, display.Work.Height)).ToArray();
-            var footprint = MeasureFootprint(ReadVisualRows(items.Length), items, desktop, spacing);
             var reserved = (groupBounds ?? new Rectangle[0]).Select(bounds => {
                 bounds.Offset(-desktop.X, -desktop.Y);
                 return bounds;
             }).ToArray();
-            var placements = DesktopIconLayout.Pack(items, desired, work, spacing, footprint, reserved);
+            var prior = arrangedGeometry == geometry && arrangedSpacing == spacing ? arrangedSnapshot : null;
+            if (!arrangementPending && prior != null && PositionsOnSameScreens(items, desktop, topology, reserved))
+            {
+                arrangedSnapshot = items;
+                return items;
+            }
+            arrangementPending = true;
+            if (spacing.X <= 0 || spacing.Y <= 0 || topology.Displays.Length == 0) return items;
+            var grids = MonitorGrids(topology, desktop, spacing, reserved, ReadVisualRows(items.Length), items);
+            var placements = DesktopIconLayout.Pack(items, desired, grids, reserved, prior);
             if (placements == null) return items;
             if (placements.Length > 0)
             {
@@ -364,13 +414,13 @@ internal sealed class DesktopIconFilter : IDisposable
                 holdLastMask = false;
                 if (!view.PositionIcons(placements, items.Length, canPosition)) return items;
                 items = view.Items(items.Length);
-                var remaining = DesktopIconLayout.Pack(items, desired, work, spacing, footprint, reserved);
+                var remaining = DesktopIconLayout.Pack(items, desired, grids, reserved, prior);
                 if (remaining == null || remaining.Length > 0) return items;
             }
             arrangedGeometry = geometry;
-            arrangedCount = items.Length;
+            arrangedSnapshot = items;
+            arrangementPending = false;
             arrangedSpacing = spacing;
-            arrangedItems = identities;
         }
         catch (COMException)
         {
@@ -413,6 +463,8 @@ internal sealed class DesktopIconFilter : IDisposable
         previousCount = -1;
         waitingForAudit = false;
         previousItems = null;
+        arrangedSnapshot = null;
+        arrangementPending = false;
         previousRows = null;
         visualMismatchSince = null;
         retryVisual = false;
@@ -435,6 +487,10 @@ internal sealed class DesktopView : IDesktopIconView
     {
         public string Name;
         public string Path;
+        public string ShellParsingName;
+        public bool? RecycleBinFull;
+        public int LogicalIconSize;
+        public int? VisualTopInset;
         public Point? Position;
         public int Index;
     }
@@ -520,6 +576,13 @@ internal sealed class DesktopView : IDesktopIconView
         [PreserveSig] int SelectAndPositionItems(uint count,
             [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] IntPtr[] pidls,
             [MarshalAs(UnmanagedType.LPArray, SizeParamIndex = 0)] Point[] positions, uint flags);
+    }
+
+    [ComImport, InterfaceType(ComInterfaceType.InterfaceIsIUnknown), Guid("1af3a467-214f-4298-908e-06b03e0b39f9")]
+    private interface FolderView2
+    {
+        void _VtblGap1_33(); // 14 IFolderView members and 19 methods up to SetViewModeAndIconSize
+        [PreserveSig] int GetViewModeAndIconSize(out uint mode, out int size);
     }
 
     [DllImport("shell32.dll")]
@@ -627,12 +690,35 @@ internal sealed class DesktopView : IDesktopIconView
 
     public DesktopItem[] Items(int count) { return ReadItems(count, true); }
 
+    internal DesktopItem[] Inventory()
+    {
+        var items = Items(ListCount());
+        if (items.Length == 0 || !items[0].Position.HasValue) return items;
+        // IFolderView reports the image anchor. Explorer adds an inset to the
+        // selection rectangle, which can differ from a plain list view at high DPI.
+        try
+        {
+            var first = VisualRows(1)[0];
+            int inset = first.Bounds.Top - WindowBounds().Top - items[0].Position.Value.Y;
+            if (first.Name == items[0].Name && first.Bounds.Height > 0 && Math.Abs(inset) <= 24)
+                foreach (var item in items) item.VisualTopInset = inset;
+        }
+        catch (ExternalException) { }
+        catch (InvalidOperationException) { }
+        catch (ArgumentException) { }
+        return items;
+    }
+
     private DesktopItem[] ReadItems(int count, bool includeNames)
     {
         int shellCount;
         Marshal.ThrowExceptionForHR(folder.ItemCount(2, out shellCount));
         if (shellCount != count) throw new InvalidOperationException("Desktop list and shell view are out of sync.");
         var items = new DesktopItem[count];
+        int logicalSize = 0;
+        var extended = includeNames ? folder as FolderView2 : null;
+        uint mode;
+        if (extended != null && extended.GetViewModeAndIconSize(out mode, out logicalSize) < 0) logicalSize = 0;
         for (int index = 0; index < count; index++)
         {
             IntPtr pidl;
@@ -641,9 +727,13 @@ internal sealed class DesktopView : IDesktopIconView
             try
             {
                 items[index] = new DesktopItem { Index = index, Path = PidlName(pidl, FilePathName),
-                    Name = includeNames ? PidlName(pidl, 0) : null };
+                    Name = includeNames ? PidlName(pidl, 0) : null, LogicalIconSize = logicalSize };
                 if (includeNames)
                 {
+                    if (items[index].Path == null)
+                        items[index].ShellParsingName = PidlName(pidl, 0x80028000); // SIGDN_DESKTOPABSOLUTEPARSING
+                    if (StringComparer.OrdinalIgnoreCase.Equals(items[index].ShellParsingName, ShellIcons.RecycleBinName))
+                        items[index].RecycleBinFull = ShellIcons.RecycleBinHasItems();
                     Point location;
                     if (folder.GetItemPosition(pidl, out location) >= 0) items[index].Position = location;
                 }
@@ -696,6 +786,11 @@ internal sealed class DesktopView : IDesktopIconView
             }
             if (ListCount() != count) throw new InvalidOperationException("Desktop item count changed during arranging.");
             if (canPosition != null && !canPosition()) return false;
+            // Explorer keeps the new-folder name in a native in-place edit control.
+            // Leave the item there until the name is committed, then retry the pending pack.
+            UIntPtr editor;
+            if (SendMessageTimeout(list, 0x1018, IntPtr.Zero, IntPtr.Zero, NoHung, 120, out editor) == IntPtr.Zero ||
+                editor != UIntPtr.Zero) return false;
             const uint positionItem = 0x80;
             Marshal.ThrowExceptionForHR(folder.SelectAndPositionItems((uint)pidls.Length, pidls,
                 placements.Select(move => move.Position).ToArray(), positionItem));

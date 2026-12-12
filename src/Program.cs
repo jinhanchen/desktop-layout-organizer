@@ -5,6 +5,11 @@ using System.Windows.Forms;
 
 internal static class Program
 {
+    internal static bool IsLogon(string[] args)
+    {
+        return Array.Exists(args, arg => string.Equals(arg, "--startup", StringComparison.OrdinalIgnoreCase));
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
@@ -50,9 +55,11 @@ internal static class Program
                 bool owner;
                 try { owner = mutex.WaitOne(0); }
                 catch (AbandonedMutexException) { owner = true; }
+                bool logon = IsLogon(args);
                 if (!owner)
                 {
-                    activation.Set();
+                    // A repeated logon notification must never open the manager.
+                    if (!logon) activation.Set();
                     return;
                 }
                 try
@@ -63,13 +70,19 @@ internal static class Program
                     var data = file.Load();
                     try
                     {
-                        if (data.StartWithWindows && !StartupRegistration.Enabled)
+                        if (!logon && data.StartWithWindows && !StartupRegistration.Enabled)
                             StartupRegistration.SetEnabled(true);
                     }
                     catch (UnauthorizedAccessException) { }
                     catch (System.Security.SecurityException) { }
                     catch (IOException) { }
-                    bool quietStart = args.Length == 1 && args[0] == "--startup";
+                    bool enableDesktopLayer = args.Length == 1 && args[0] == "--enable-desktop-layer";
+                    if (enableDesktopLayer && !data.UseDesktopLayer)
+                    {
+                        data.UseDesktopLayer = true;
+                        file.Save(data);
+                    }
+                    bool quietStart = enableDesktopLayer || logon;
                     using (var context = new Organizer(file, data, activation, quietStart))
                         Application.Run(context);
                 }

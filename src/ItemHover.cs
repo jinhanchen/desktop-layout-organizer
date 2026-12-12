@@ -63,10 +63,10 @@ internal sealed class ItemHover : IDisposable
             float stroke = Math.Max(1, scale) * (contrast ? 2 : 1);
             if (box.Width <= 2 * stroke || box.Height <= 2 * stroke) return;
             var bounds = new RectangleF(box.X + stroke, box.Y + stroke, box.Width - 2 * stroke, box.Height - 2 * stroke);
-            using (var shape = RoundedRectangle(bounds, 6 * scale))
+            using (var shape = RoundedRectangle(bounds, (glass ? 10 : 6) * scale))
             {
                 if (!selected && !contrast)
-                    using (var fill = new SolidBrush(Color.FromArgb((int)((glass ? 20 : 14) * strength), ink)))
+                    using (var fill = new SolidBrush(Color.FromArgb((int)((glass ? 22 : 14) * strength), ink)))
                         graphics.FillPath(fill, shape);
                 using (var line = new Pen(contrast ? ink : Color.FromArgb((int)((glass ? 64 : 68) * strength), ink), stroke))
                     graphics.DrawPath(line, shape);
