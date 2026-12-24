@@ -86,17 +86,26 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
     private static readonly IntPtr Topmost = new IntPtr(-1);
     private LayerSurface surface;
     private Rectangle line;
-    private readonly bool dotted;
+    internal enum Kind { Alignment, Dotted, SelectionEdge, SelectionFill }
+    private readonly Kind kind;
+    private bool Uniform { get { return kind == Kind.SelectionEdge || kind == Kind.SelectionFill; } }
 
-    public GridGuideWindow(bool dotted = false)
+    public GridGuideWindow(Kind kind = Kind.Alignment)
     {
-        this.dotted = dotted;
+        this.kind = kind;
         CreateHandle(new CreateParams { Style = unchecked((int)0x80000000),
             ExStyle = 0x08000000 | 0x00000080 | 0x00000020 | LayerSurface.LayeredStyle,
-            Caption = dotted ? "DesktopLayoutOrganizer.Marquee" : null,
+            Caption = kind == Kind.Alignment ? null : "DesktopLayoutOrganizer.Marquee",
             X = 0, Y = 0, Width = 1, Height = 1 });
+        // SysListView32 blends COLOR_HOTLIGHT at 70/255. Let Windows resize the
+        // uniform layer without allocating a desktop-sized bitmap on every move.
+        byte opacity = kind == Kind.SelectionFill ? (byte)70 : (byte)255;
+        if (Uniform && !SetLayeredWindowAttributes(Handle, 0, opacity, 2))
+            DestroyHandle();
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool SetLayeredWindowAttributes(IntPtr window, uint key, byte alpha, uint flags);
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")]
@@ -120,6 +129,13 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
 
     protected override void WndProc(ref Message message)
     {
+        if (Uniform && message.Msg == 0x14 && message.WParam != IntPtr.Zero) // WM_ERASEBKGND
+        {
+            using (var graphics = Graphics.FromHdc(message.WParam))
+                graphics.Clear(kind == Kind.SelectionEdge ? SystemColors.Highlight : SystemColors.HotTrack);
+            message.Result = new IntPtr(1);
+            return;
+        }
         if (message.Msg == 0x0084)
         {
             message.Result = new IntPtr(-1);
@@ -130,6 +146,7 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
 
     public void SetLine(Rectangle next, IntPtr? belowWindow = null)
     {
+        if (Handle == IntPtr.Zero) return;
         if (next.Width <= 0 || next.Height <= 0)
         {
             if (Visible) ShowWindow(Handle, 0);
@@ -140,7 +157,7 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
         if (line != next)
         {
             if (!SetWindowPos(Handle, layer, next.X, next.Y, next.Width, next.Height, noActivate)) return;
-            if (surface == null || surface.Dimensions != next.Size)
+            if (!Uniform && (surface == null || surface.Dimensions != next.Size))
             {
                 if (surface != null) surface.Dispose();
                 surface = new LayerSurface(next.Size);
@@ -159,7 +176,7 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
     private void PaintLine(Graphics graphics, Size size)
     {
         var color = Color.FromArgb(85, 166, 247);
-        if (!dotted)
+        if (kind != Kind.Dotted)
         {
             graphics.Clear(color);
             return;
@@ -180,6 +197,6 @@ internal sealed class GridGuideWindow : NativeWindow, IDisposable
     public void Dispose()
     {
         if (surface != null) surface.Dispose();
-        DestroyHandle();
+        if (Handle != IntPtr.Zero) DestroyHandle();
     }
 }

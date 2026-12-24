@@ -11,6 +11,7 @@ internal sealed class DesktopInventoryReader
     private readonly Func<DesktopView.DesktopItem[]> read;
     private Action<DesktopView.DesktopItem[]> listeners;
     private bool reading;
+    private int generation;
 
     internal DesktopInventoryReader(Func<DesktopView.DesktopItem[]> read) { this.read = read; }
 
@@ -19,6 +20,7 @@ internal sealed class DesktopInventoryReader
         listeners += completed;
         if (reading) return;
         reading = true;
+        int started = generation;
         var ui = SynchronizationContext.Current as WindowsFormsSynchronizationContext ?? new WindowsFormsSynchronizationContext();
         var worker = new Thread(delegate()
         {
@@ -28,6 +30,7 @@ internal sealed class DesktopInventoryReader
             try
             {
                 ui.Post(delegate {
+                    if (started != generation) return;
                     reading = false;
                     var notify = listeners;
                     listeners = null;
@@ -39,6 +42,16 @@ internal sealed class DesktopInventoryReader
         }) { IsBackground = true, Name = "Desktop inventory" };
         worker.SetApartmentState(ApartmentState.STA);
         worker.Start();
+    }
+
+    // A replacement Explorer list cannot share the previous list's in-flight
+    // result. Keep any manager subscribers and let the new list read immediately.
+    internal void Invalidate()
+    {
+        if (!reading) return;
+        generation++;
+        reading = false;
+        if (listeners != null) Request(null);
     }
 
     internal void Forget(Action<DesktopView.DesktopItem[]> completed) { listeners -= completed; }

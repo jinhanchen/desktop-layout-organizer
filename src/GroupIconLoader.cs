@@ -8,7 +8,7 @@ using UiTimer = System.Windows.Forms.Timer;
 
 internal sealed class GroupIconLoader : IDisposable
 {
-    private sealed class Request
+    internal sealed class Request
     {
         internal WeakReference<GroupWindow> Owner;
         internal Action<string, Bitmap> DesktopResult;
@@ -31,7 +31,8 @@ internal sealed class GroupIconLoader : IDisposable
     private int outstanding;
     private volatile bool disposed;
 
-    internal GroupIconLoader() : this(ShellIcons.ReadBitmap, Math.Min(3, Environment.ProcessorCount)) { }
+    internal GroupIconLoader() : this(ShellIcons.ReadBitmap,
+        Environment.ProcessorCount >= 8 ? 4 : Math.Min(3, Environment.ProcessorCount)) { }
 
     internal GroupIconLoader(Func<string, int, Bitmap> read, int maxWorkers = 1)
     {
@@ -40,16 +41,17 @@ internal sealed class GroupIconLoader : IDisposable
         timer.Tick += delegate { Publish(); };
     }
 
-    internal bool TryRequest(WeakReference<GroupWindow> owner, string path, int pixels)
+    internal Request TryRequest(WeakReference<GroupWindow> owner, string path, int pixels)
     {
-        if (disposed) return false;
+        if (disposed) return null;
         if (outstanding == Capacity)
         {
             deferred.Add(owner);
-            return false;
+            return null;
         }
-        Enqueue(new Request { Owner = owner, Path = path, Pixels = pixels });
-        return true;
+        var request = new Request { Owner = owner, Path = path, Pixels = pixels };
+        Enqueue(request);
+        return request;
     }
 
     internal void RequestDesktopBatch(string[] paths, int pixels, Action<string, Bitmap> result)
@@ -145,7 +147,7 @@ internal sealed class GroupIconLoader : IDisposable
                 if (result.Owner != owner) continue;
                 completed.RemoveAt(i);
                 outstanding--;
-                window.AcceptIcon(result.Path, result.Pixels, result.Image);
+                window.AcceptIcon(result);
             }
         }
     }
@@ -185,7 +187,7 @@ internal sealed class GroupIconLoader : IDisposable
             GroupWindow owner;
             if (request.Owner.TryGetTarget(out owner))
             {
-                if (owner.AcceptIcon(request.Path, request.Pixels, request.Image)) repaint.Add(request.Owner);
+                if (owner.AcceptIcon(request)) repaint.Add(request.Owner);
             }
             else if (request.Image != null) request.Image.Dispose();
         }

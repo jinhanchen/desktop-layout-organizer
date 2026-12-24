@@ -45,6 +45,7 @@ internal sealed partial class SettingsWindow
         {
             if (keys != Keys.Apps && keys != (Keys.Shift | Keys.F10))
                 return base.ProcessCmdKey(ref msg, keys);
+            CancelClick();
             ShowCollectionMenu(new IntPtr(-1));
             return true;
         }
@@ -64,16 +65,23 @@ internal sealed partial class SettingsWindow
             {
                 int coordinates = unchecked((int)packed.ToInt64());
                 anchor = PointToClient(new Point((short)coordinates, (short)(coordinates >> 16)));
-                var target = GetItemAt(anchor.X, anchor.Y);
-                if (target == null || !(target.Tag is string)) return;
-                Focus();
-                if (!target.Selected)
-                {
-                    SelectedItems.Clear();
-                    target.Selected = true;
-                }
-                target.Focused = true;
+                ShowCollectionMenuAt(anchor);
+                return;
             }
+            ContextMenuStrip.Show(this, anchor);
+        }
+
+        private void ShowCollectionMenuAt(Point anchor)
+        {
+            var target = GetItemAt(anchor.X, anchor.Y);
+            if (target == null || !(target.Tag is string)) return;
+            Focus();
+            if (!target.Selected)
+            {
+                SelectedItems.Clear();
+                target.Selected = true;
+            }
+            target.Focused = true;
             ContextMenuStrip.Show(this, anchor);
         }
     }

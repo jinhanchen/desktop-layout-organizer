@@ -516,6 +516,8 @@ internal sealed partial class SettingsWindow : Form
     {
         internal Action<ListViewItem> SingleClick;
         private bool trackingClick;
+        private ListViewItem pendingOpen;
+        private readonly ListMenuChord menuChord = new ListMenuChord();
         public LaunchListView()
         {
             DoubleBuffered = true;
@@ -532,14 +534,32 @@ internal sealed partial class SettingsWindow : Form
             public uint Keys;
         }
 
-        protected override void OnItemDrag(ItemDragEventArgs e) { trackingClick = false; ClearHover(); base.OnItemDrag(e); }
-        protected override void OnLostFocus(EventArgs e) { trackingClick = false; base.OnLostFocus(e); RefreshHover(); }
+        private void CancelClick()
+        {
+            trackingClick = false;
+            pendingOpen = null;
+            menuChord.Cancel();
+        }
+
+        protected override void OnItemDrag(ItemDragEventArgs e) { CancelClick(); ClearHover(); base.OnItemDrag(e); }
+        protected override void OnLostFocus(EventArgs e) { CancelClick(); base.OnLostFocus(e); RefreshHover(); }
         protected override void WndProc(ref Message m)
         {
             const int leftDown = 0x201, leftDouble = 0x203, wheel = 0x20A, reflectedNotify = 0x204E;
+            Point anchor;
+            if (menuChord.TryGetMenu(ref m, ClientRectangle, out anchor) && ContextMenuStrip != null)
+            {
+                CancelClick();
+                ShowCollectionMenuAt(anchor);
+                return;
+            }
+            if (m.Msg == 0x204 || m.Msg == 0x206 || m.Msg == 0x001f || m.Msg == wheel)
+                CancelClick();
+            if ((m.Msg == 0x202 && (m.WParam.ToInt64() & 2) != 0) ||
+                (m.Msg == 0x205 && (m.WParam.ToInt64() & 1) != 0)) pendingOpen = null;
             if (m.Msg == 0x007B && ContextMenuStrip != null)
             {
-                trackingClick = false;
+                CancelClick();
                 ShowCollectionMenu(m.LParam);
                 return;
             }
@@ -549,8 +569,8 @@ internal sealed partial class SettingsWindow : Form
                 PaintHoverNotification(ref m);
                 return;
             }
-            if (m.Msg == leftDown) trackingClick = ((int)m.WParam & (4 | 8)) == 0 && ModifierKeys == Keys.None;
-            else if (m.Msg == leftDouble || m.Msg == wheel) trackingClick = false;
+            if (m.Msg == leftDown) trackingClick = ((int)m.WParam & (2 | 4 | 8)) == 0 && ModifierKeys == Keys.None;
+            else if (m.Msg == leftDouble) trackingClick = false;
             // The native list has a modal mouse-tracking loop. NM_CLICK reports the actual
             // release hit even when WinForms synthesizes MouseUp from the current cursor.
             if (m.Msg == reflectedNotify && m.LParam != IntPtr.Zero && trackingClick &&
@@ -561,7 +581,17 @@ internal sealed partial class SettingsWindow : Form
                 trackingClick = false;
                 base.WndProc(ref m);
                 if (click.Item >= 0 && click.Item < Items.Count && click.Keys == 0 && ModifierKeys == Keys.None &&
-                    SingleClick != null) SingleClick(Items[click.Item]);
+                    SingleClick != null && (MouseButtons & MouseButtons.Right) == 0)
+                {
+                    // NM_CLICK can precede the queued button releases. Give a chord
+                    // one message turn to cancel launch, without a double-click delay.
+                    var row = pendingOpen = Items[click.Item];
+                    BeginInvoke(new Action(delegate {
+                        if (pendingOpen != row) return;
+                        pendingOpen = null;
+                        if (!IsDisposed && Visible && row.ListView == this && row.Selected) SingleClick(row);
+                    }));
+                }
                 return;
             }
             base.WndProc(ref m);

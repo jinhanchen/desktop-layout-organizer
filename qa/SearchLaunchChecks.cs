@@ -186,8 +186,8 @@ internal static class SearchLaunchChecks
                     Display = new Display { Bounds = display.Bounds, Dpi = 144, Primary = true }, Icon = 40,
                     Bounds = new System.Drawing.Rectangle(520, 20, 450, 320) });
                 Check(ReferenceEquals(icons[path], previous), "moving to 150% keeps the previous icon visible during loading");
-                var late = new System.Drawing.Bitmap(40, 40);
-                Check(!second.AcceptIcon(path, 40, late) && ReferenceEquals(icons[path], previous),
+                var late = new GroupIconLoader.Request { Path = path, Pixels = 40, Image = new System.Drawing.Bitmap(40, 40) };
+                Check(!second.AcceptIcon(late) && ReferenceEquals(icons[path], previous),
                     "a late 96-DPI result cannot replace the pending 144-DPI icon");
                 highDpiGate.Set();
                 clock.Restart();

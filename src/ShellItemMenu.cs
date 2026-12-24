@@ -1,6 +1,7 @@
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows.Forms;
 
 internal sealed class ShellItemMenu : IDisposable
@@ -29,6 +30,8 @@ internal sealed class ShellItemMenu : IDisposable
     {
         [PreserveSig] int QueryContextMenu(IntPtr menu, uint index, uint first, uint last, uint flags);
         [PreserveSig] int InvokeCommand(ref InvokeInfo info);
+        [PreserveSig] int GetCommandString(UIntPtr offset, uint type, IntPtr reserved,
+            [Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, uint length);
     }
 
     [ComImport, Guid("000214F4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -60,8 +63,6 @@ internal sealed class ShellItemMenu : IDisposable
     private static extern int SHBindToParent(IntPtr pidl, ref Guid iid,
         [MarshalAs(UnmanagedType.Interface)] out Folder parent, out IntPtr child);
     [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern bool AppendMenu(IntPtr menu, uint flags, UIntPtr id, string text);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     internal static extern bool SHObjectProperties(IntPtr owner, uint type, string path, string page);
     [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
@@ -113,7 +114,7 @@ internal sealed class ShellItemMenu : IDisposable
         finally { foreach (var id in ids) if (id != IntPtr.Zero) Marshal.FreeCoTaskMem(id); }
     }
 
-    internal static ShellItemMenu CreateSelection(IntPtr owner, string[] names)
+    internal static ShellItemMenu CreateSelection(IntPtr owner, string[] names, bool canRename = false)
     {
         if (names.Length == 0 || Array.Exists(names, string.IsNullOrEmpty)) return null;
         var result = new ShellItemMenu();
@@ -123,6 +124,7 @@ internal sealed class ShellItemMenu : IDisposable
             if (!result.BindSelection(owner, names)) return null;
             result.popup = CreatePopupMenu();
             uint flags = (Control.ModifierKeys & Keys.Shift) != 0 ? 0x100u : 0; // CMF_EXTENDEDVERBS
+            if (canRename && names.Length == 1) flags |= 0x10; // CMF_CANRENAME
             if (result.popup == IntPtr.Zero ||
                 result.menu.QueryContextMenu(result.popup, 0, FirstCommand, LastCommand, flags) < 0 ||
                 result.ItemCount <= 0) return null;
@@ -136,46 +138,50 @@ internal sealed class ShellItemMenu : IDisposable
 
     internal int ItemCount { get { return GetMenuItemCount(popup); } }
 
-    internal enum ActionId : uint { Cancel, Open, Copy, CopyPath, Properties, More }
-
-    // Do not enumerate third-party shell extensions until the user asks for them.
-    // Keep the same native popup owner, keyboard handling and monitor placement.
-    internal static ActionId ShowCommon(Point location, bool single)
+    internal static void ShowSelection(Control owner, Point location, string[] paths, Action rename)
     {
-        var handle = CreatePopupMenu();
-        if (handle == IntPtr.Zero) return ActionId.More;
         try
         {
-            if ((single && !AppendMenu(handle, 0, (UIntPtr)(uint)ActionId.Open, "打开(&O)")) ||
-                !AppendMenu(handle, 0, (UIntPtr)(uint)ActionId.Copy, "复制(&C)\tCtrl+C") ||
-                !AppendMenu(handle, 0, (UIntPtr)(uint)ActionId.CopyPath, "复制为路径(&A)\tCtrl+Shift+C") ||
-                (single && !AppendMenu(handle, 0, (UIntPtr)(uint)ActionId.Properties, "属性(&R)")) ||
-                !AppendMenu(handle, 0x800, UIntPtr.Zero, null) ||
-                !AppendMenu(handle, 0, (UIntPtr)(uint)ActionId.More, "显示更多选项(&M)\tShift+右键"))
-                return ActionId.More;
-            return (ActionId)Track(handle, null, location);
+            using (var shell = CreateSelection(owner.Handle, paths, rename != null))
+            {
+                if (shell == null)
+                {
+                    System.Media.SystemSounds.Beep.Play();
+                    return;
+                }
+                if (!owner.IsDisposed && owner.IsHandleCreated)
+                    shell.Show(owner, location, rename);
+            }
         }
-        finally { DestroyMenu(handle); }
+        catch (ExternalException error) { System.Diagnostics.Trace.WriteLine(error); }
     }
 
-    private static uint Track(IntPtr handle, ShellItemMenu context, Point location)
+    private bool IsRename(uint command)
     {
-        // The icon list is a child of Explorer. A top-level window on this thread
-        // keeps the native popup active and receives its owner-draw messages.
-        using (var host = new PopupHost(context, location))
+        // The Shell supplies the menu entry, but the view owns inline editing.
+        // Use the canonical verb so localized captions and extension IDs work.
+        var verb = new StringBuilder(128);
+        return menu.GetCommandString((UIntPtr)(command - FirstCommand), 4, IntPtr.Zero, verb,
+            (uint)verb.Capacity) == 0 && string.Equals(verb.ToString(), "rename", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void Show(Control owner, Point location, Action rename)
+    {
+        uint command;
+        using (var host = new PopupHost(this, location))
         {
             host.Show();
             host.Activate();
-            return TrackPopupMenuEx(handle, 0x0102, location.X, location.Y, host.Handle, IntPtr.Zero);
+            command = TrackPopupMenuEx(popup, 0x0102, location.X, location.Y, host.Handle, IntPtr.Zero);
         }
-    }
-
-    internal void Show(IntPtr owner, Point location)
-    {
-        uint command = Track(popup, this, location);
-        if (command < FirstCommand || command > LastCommand) return;
+        if (command < FirstCommand || command > LastCommand || owner.IsDisposed || !owner.IsHandleCreated) return;
+        if (rename != null && IsRename(command))
+        {
+            rename();
+            return;
+        }
         var target = new InvokeInfo {
-            Size = Marshal.SizeOf(typeof(InvokeInfo)), Owner = owner, Show = 1,
+            Size = Marshal.SizeOf(typeof(InvokeInfo)), Owner = owner.Handle, Show = 1,
             Verb = new IntPtr(command - FirstCommand)
         };
         Marshal.ThrowExceptionForHR(menu.InvokeCommand(ref target));
@@ -196,7 +202,7 @@ internal sealed class ShellItemMenu : IDisposable
 
         protected override void WndProc(ref Message message)
         {
-            if (menu != null && menu.Forward(ref message)) return;
+            if (menu.Forward(ref message)) return;
             base.WndProc(ref message);
         }
     }

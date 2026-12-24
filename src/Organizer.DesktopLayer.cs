@@ -19,13 +19,21 @@ internal sealed partial class Organizer
     private bool desktopLayerLoadingImages;
     private readonly GroupIconLoader desktopIcons = new GroupIconLoader(ShellIcons.ReadDesktopBitmap,
         Environment.ProcessorCount >= 8 ? 2 : 1);
-    private int desktopReadFailures;
+    private long? desktopReadFailureSince;
+    private int renameRevision;
 
     internal void SelectGroupItem(GroupWindow target, string path)
     {
         if (desktopLayer != null && !desktopLayer.IsDisposed) desktopLayer.ClearSelection();
         ClearGroupSelection(target);
         if (target != null) target.SetSelection(path);
+        if (DesktopLayerReady) desktopLayer.FocusForGroup();
+    }
+
+    private bool GroupKey(Keys keys)
+    {
+        var selected = windows.FirstOrDefault(window => window.Visible && window.SelectedPath != null);
+        return selected != null && selected.HandleItemKey(keys);
     }
 
     internal void ClearGroupSelection(GroupWindow except = null)
@@ -58,37 +66,45 @@ internal sealed partial class Organizer
     {
         nextIconCheck = now + (DesktopLayerReady ? 900 : 150);
         var host = Platform.DesktopViewWindow(Platform.DesktopHost());
-        if (host == IntPtr.Zero || iconWindow == IntPtr.Zero || active == null ||
-            transition.Pending || wallpaperOnly)
+        if (host == IntPtr.Zero || iconWindow == IntPtr.Zero || active == null || wallpaperOnly)
         {
             CloseDesktopLayer();
             return;
         }
-        if (desktopLayerRead != null || (desktopLayer != null && desktopLayer.MenuOpen)) return;
+        // Display and wake hints can settle back to the exact same topology.
+        // Defer new geometry without tearing down a working desktop.
+        if (DisplaySwitching) { nextIconCheck = now + 150; return; }
+        if (desktopLayerRead != null || (desktopLayer != null && desktopLayer.InputBusy)) return;
         if (Control.MouseButtons != MouseButtons.None) { nextIconCheck = now + 180; return; }
         var source = iconWindow;
+        int revision = renameRevision;
         desktopLayerRead = delegate(DesktopView.DesktopItem[] items) {
             desktopLayerRead = null;
-            if (disposed || !DesktopLayerEnabled || transition.Pending || wallpaperOnly) return;
-            if (Control.MouseButtons != MouseButtons.None || dragging || (desktopLayer != null && desktopLayer.MenuOpen))
+            if (revision != renameRevision) { nextIconCheck = 0; return; }
+            if (disposed || !DesktopLayerEnabled || DisplaySwitching || wallpaperOnly) return;
+            if (Control.MouseButtons != MouseButtons.None || dragging || (desktopLayer != null && desktopLayer.InputBusy))
             {
                 nextIconCheck = 0;
                 return;
             }
-            if (source != iconWindow || host != Platform.DesktopViewWindow(Platform.DesktopHost()))
+            var currentHost = Platform.DesktopHost();
+            if (source != iconWindow || host != Platform.DesktopViewWindow(currentHost) ||
+                source != Platform.DesktopIconWindow(currentHost))
             {
                 CloseDesktopLayer();
                 return;
             }
             if (items == null)
             {
-                // Explorer can change its list between ItemCount and Item. Keep the
-                // last good frame through a short refresh, then fall back if it persists.
-                if (++desktopReadFailures >= 4) CloseDesktopLayer();
-                else nextIconCheck = clock.ElapsedMilliseconds + 180;
+                // A single Explorer refresh can trigger many reads in one frame.
+                // Use the same grace period as the desktop icon mask.
+                long failedAt = clock.ElapsedMilliseconds;
+                if (!desktopReadFailureSince.HasValue) desktopReadFailureSince = failedAt;
+                if (failedAt - desktopReadFailureSince.Value >= 2700) CloseDesktopLayer();
+                nextIconCheck = failedAt + 180;
                 return;
             }
-            desktopReadFailures = 0;
+            desktopReadFailureSince = null;
 
             try
             {
@@ -99,15 +115,23 @@ internal sealed partial class Organizer
                 {
                     CloseDesktopLayer();
                     desktopLayer = new DesktopLayerWindow(host, iconSize);
+                    desktopLayer.RenameItem = RenameItem;
+                    desktopLayer.GroupKey = GroupKey;
+                    desktopLayer.DesktopBlur += delegate {
+                        foreach (var window in windows) window.CancelPendingRename();
+                    };
                     desktopLayer.DesktopInput += delegate { ClearGroupSelection(); };
                     desktopLayer.RefreshRequested += delegate {
+                        foreach (var window in windows) window.RetryFailedIcons();
                         if (DesktopLayerReady) LoadDesktopLayerImages(desktopLayer);
                         SyncDesktopIcons(true);
                     };
                     desktopLayerHost = host;
                 }
                 var bounds = active.Displays.Select(display => display.Bounds).Aggregate(Rectangle.Union);
-                var loose = DesktopLayerWindow.LooseItems(items, data.Groups.SelectMany(group => group.Paths));
+                Point[] hiddenSlots;
+                var loose = DesktopLayerWindow.LooseItems(items, data.Groups.SelectMany(group => group.Paths),
+                    out hiddenSlots);
                 if (desktopLayer.AwaitStableLayout(loose, clock.ElapsedMilliseconds))
                 {
                     nextIconCheck = clock.ElapsedMilliseconds + 100;
@@ -118,7 +142,7 @@ internal sealed partial class Organizer
                 var work = active.Displays.Select(display => display.Work).ToArray();
                 var layer = desktopLayer;
                 bool firstFrame = !DesktopLayerReady;
-                bool shown = layer.UpdateDesktop(bounds, material, source, loose, groups, work, iconSize);
+                bool shown = layer.UpdateDesktop(bounds, material, source, loose, groups, work, iconSize, hiddenSlots);
                 if (disposed || desktopLayer != layer) return;
                 if (!shown || !DesktopLayerReady)
                 {
@@ -143,7 +167,7 @@ internal sealed partial class Organizer
 
     private void CloseDesktopLayer()
     {
-        desktopReadFailures = 0;
+        desktopReadFailureSince = null;
         if (desktopLayerRead != null)
         {
             desktopInventory.Forget(desktopLayerRead);
@@ -166,11 +190,15 @@ internal sealed partial class Organizer
 
         desktopLayerLoadingImages = true;
         int pixels = window.IconSize;
+        int revision = window.ArtworkRevision;
         // Keep desktop reads independent of slow group shortcuts. Reuse the STA
         // workers across batches and publish each finished image on the UI thread.
         int remaining = paths.Length;
         desktopIcons.RequestDesktopBatch(paths, pixels, delegate(string path, Bitmap image) {
-            if (!disposed && desktopLayer == window && !window.IsDisposed && window.IconSize == pixels)
+            // A refresh can arrive before the very first image has a cache entry.
+            // The superseded batch must not overwrite the refresh or restart its failure delay.
+            if (!disposed && desktopLayer == window && !window.IsDisposed && window.IconSize == pixels &&
+                revision == window.ArtworkRevision)
                 window.SetImage(path, image);
             if (--remaining != 0) return;
             desktopLayerLoadingImages = false;

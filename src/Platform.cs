@@ -69,6 +69,11 @@ internal static class Platform
     {
         if (!IsWindowVisible(window)) ShowWindow(window, 5);
     }
+
+    internal static void RestoreWithoutActivation(IntPtr window)
+    {
+        ShowWindow(window, 4); // SW_SHOWNOACTIVATE
+    }
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -226,6 +231,12 @@ internal static class Platform
     // it behind applications. Inserting grids there would put them above those apps.
     private static bool HasVisibleAppBelow(IntPtr desktop, HashSet<IntPtr> groups, IntPtr foreground)
     {
+        // Show Desktop and the background menu can raise the shell over windows
+        // that still have WS_VISIBLE. They are behind the desktop, not a reason
+        // to send the grids to HWND_BOTTOM. ScanDesktopBand still protects every
+        // visible window above the desktop, including the menu and Run dialog.
+        if (desktop == foreground || desktop == GetShellWindow()) return false;
+
         const uint next = 2; // GW_HWNDNEXT
         var window = GetWindow(desktop, next);
         if (window == IntPtr.Zero) return false;
@@ -247,18 +258,9 @@ internal static class Platform
     private static bool IsApplicationLayer(IntPtr window, IntPtr foreground)
     {
         if (!IsOnScreen(window)) return false;
-        const int extendedStyle = -20, noActivate = 0x08000000, toolWindow = 0x00000080;
-        int style = GetWindowLong(window, extendedStyle);
-        // While showing the desktop, Explorer can leave IME toolbars and click-through
-        // application helpers below it. Ignore these only when they cannot take focus.
-        return window == foreground || (style & noActivate) == 0 ||
-            ((style & toolWindow) == 0 && !IsClickThroughOverlay(style));
-    }
-
-    private static bool IsClickThroughOverlay(int style)
-    {
-        const int mask = 0x08000000 | LayerSurface.LayeredStyle | 0x00000020; // WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
-        return (style & mask) == mask;
+        // Background helpers need not be tool windows or click-through overlays.
+        const int extendedStyle = -20, noActivate = 0x08000000;
+        return window == foreground || (GetWindowLong(window, extendedStyle) & noActivate) == 0;
     }
 
     private static bool IsOnScreen(IntPtr window)
@@ -403,27 +405,79 @@ internal static class ShellIcons
                 int index = info.Index & 0x00ffffff;
                 int overlay = (int)((uint)info.Index >> 24);
                 uint style = Transparent | (uint)(overlay << 8);
-                if (best == null || best.Width < pixels) Replace(ref best, FromList(ExtraLarge, index, style));
-                if (best == null || best.Width < pixels || pixels > 48)
+                // Compact grids can land between the 32 and 48 px shell frames.
+                // Try the original first so we need only one image-list read.
+                bool preferOriginal = pixels > 32 && pixels != 48;
+                if (!preferOriginal && (best == null || best.Width < pixels))
+                    Replace(ref best, FromList(ExtraLarge, index, style));
+                if (preferOriginal || best == null || best.Width < pixels)
                 {
                     var jumbo = FromList(Jumbo, index, style);
                     try
                     {
-                        if (jumbo != null && (best == null || !IsPaddedJumbo(jumbo, best.Size)))
+                        if (jumbo != null && !IsPaddedJumbo(jumbo))
                         { Replace(ref best, jumbo); jumbo = null; }
                     }
                     finally { if (jumbo != null) jumbo.Dispose(); }
-                    if (pidl == IntPtr.Zero && (best == null || best.Width < pixels || (pixels > 48 && best.Width < JumboPixels)))
-                        Replace(ref best, FromResource(path, pixels, overlay));
                 }
+                if (preferOriginal && (best == null || best.Width < pixels))
+                    Replace(ref best, FromList(ExtraLarge, index, style));
+                if (pidl == IntPtr.Zero && (best == null || best.Width < pixels || (pixels > 48 && best.Width < JumboPixels)))
+                    Replace(ref best, FromResource(path, pixels, overlay));
             }
             if (best == null) return null;
             if (best.Width != pixels || best.Height != pixels) return ScaleBitmap(best, pixels);
+            // At 100% the native 48px frame often has pixel-aligned artwork
+            // that is sharper than a reduced jumbo. Keep its exact silhouette.
+            if (pixels == 48) EnhanceIconDetail(best);
             var exact = best;
             best = null;
             return exact;
         }
         finally { if (best != null) best.Dispose(); }
+    }
+
+    internal static void EnhanceIconDetail(Bitmap image)
+    {
+        var format = image.PixelFormat;
+        if (format != System.Drawing.Imaging.PixelFormat.Format32bppArgb &&
+            format != System.Drawing.Imaging.PixelFormat.Format32bppPArgb) return;
+        int width = image.Width, height = image.Height;
+        var bits = image.LockBits(new Rectangle(0, 0, width, height),
+            System.Drawing.Imaging.ImageLockMode.ReadWrite, format);
+        try
+        {
+            var source = new int[width * height];
+            for (int y = 0; y < height; y++)
+                Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), source, y * width, width);
+            var row = new int[width];
+            for (int y = 1; y < height - 1; y++)
+            {
+                Array.Copy(source, y * width, row, 0, width);
+                for (int x = 1; x < width - 1; x++)
+                {
+                    int i = y * width + x;
+                    int c = source[i], l = source[i - 1], r = source[i + 1];
+                    int u = source[i - width], d = source[i + width];
+                    // Never sharpen across transparency or introduce bright/dark halos.
+                    if (((c & l & r & u & d) >> 24) != -1 || (c == l && c == r && c == u && c == d)) continue;
+                    for (int shift = 0; shift < 24; shift += 8)
+                    {
+                        int v = (c >> shift) & 255, a = (l >> shift) & 255, b = (r >> shift) & 255;
+                        int above = (u >> shift) & 255, below = (d >> shift) & 255;
+                        int delta = (4 * v - a - b - above - below) / 8;
+                        if (delta == 0) continue;
+                        int low = Math.Min(Math.Min(a, b), Math.Min(above, below));
+                        int high = Math.Max(Math.Max(a, b), Math.Max(above, below));
+                        int change = delta > 0 ? Math.Min(14, Math.Min(delta, Math.Max(0, high - v))) :
+                            Math.Max(-14, Math.Max(delta, Math.Min(0, low - v)));
+                        row[x] += change << shift;
+                    }
+                }
+                Marshal.Copy(row, 0, IntPtr.Add(bits.Scan0, y * bits.Stride), width);
+            }
+        }
+        finally { image.UnlockBits(bits); }
     }
 
     private static void Replace(ref Bitmap previous, Bitmap next)
@@ -535,11 +589,12 @@ internal static class ShellIcons
         finally { DestroyIcon(handle); }
     }
 
-    private static bool IsPaddedJumbo(Bitmap jumbo, Size smaller)
+    internal static bool IsPaddedJumbo(Bitmap jumbo)
     {
-        // For legacy icons Windows can put the entire extra-large entry in the upper-left
-        // corner of the jumbo canvas, including its shortcut overlay. Use the smaller entry.
-        if (jumbo.Width <= smaller.Width || jumbo.Height <= smaller.Height) return false;
+        // Shell can paste a DPI-scaled entry (e.g. 72px at 150%), arrow included,
+        // into a 256px canvas. Check for empty right and bottom halves, independent
+        // of the size returned by SHGetFileInfo or the monitor drawing the icon.
+        if (jumbo.Width != JumboPixels || jumbo.Height != JumboPixels) return false;
         var area = new Rectangle(Point.Empty, jumbo.Size);
         var bits = jumbo.LockBits(area, System.Drawing.Imaging.ImageLockMode.ReadOnly,
             System.Drawing.Imaging.PixelFormat.Format32bppArgb);
@@ -549,7 +604,7 @@ internal static class ShellIcons
             for (int y = 0; y < jumbo.Height; y++)
             {
                 Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), row, 0, row.Length);
-                for (int x = y < smaller.Height ? smaller.Width : 0; x < row.Length; x++)
+                for (int x = y < JumboPixels / 2 ? JumboPixels / 2 : 0; x < row.Length; x++)
                     if ((row[x] & unchecked((int)0xff000000)) != 0) return false;
             }
             return true;

@@ -34,7 +34,7 @@ internal static class IconResolutionChecks
             CreateLink(inherited, multi, null);
             var read = shellIcons.GetMethod("ReadBitmap", Static, null, new[] { typeof(string), typeof(int) }, null);
             report.Add(read == null ? "Reader: legacy ShellIcons.Read." : "Reader: ShellIcons.ReadBitmap.");
-            foreach (int size in new[] { 48, 72 })
+            foreach (int size in new[] { 35, 43, 48, 72 })
             {
                 using (var rawIcon = Read(read, multi, size))
                 using (var rawLink = Read(read, link, size))
@@ -57,6 +57,8 @@ internal static class IconResolutionChecks
                 }
             }
             CheckMissingJumboFrame(read, folder, target);
+            CheckLegacyShortcut(read, folder, target);
+            CheckNativeDetail();
             CheckConcurrentIconReaders(read, link);
         }
         catch (Exception e) { failures++; report.Add("FAIL " + e); }
@@ -64,9 +66,62 @@ internal static class IconResolutionChecks
         return failures == 0 ? 0 : 1;
     }
 
+    private static void CheckLegacyShortcut(MethodInfo read, string folder, string target)
+    {
+        // Reproduce Shell padding even when the test machine uses 100% scale.
+        using (var canvas = new Bitmap(256, 256, PixelFormat.Format32bppArgb))
+        using (var graphics = Graphics.FromImage(canvas))
+        {
+            foreach (int edge in new[] { 48, 72, 96, 120 })
+            {
+                graphics.FillEllipse(Brushes.Blue, 2, 2, edge - 4, edge - 4);
+                graphics.FillRectangle(Brushes.White, 0, edge * 2 / 3, edge / 3, edge / 3);
+                Check(ShellIcons.IsPaddedJumbo(canvas), edge + "px corner artwork with arrow is padded");
+            }
+            graphics.Clear(Color.Transparent);
+            graphics.FillEllipse(Brushes.Blue, 92, 92, 72, 72);
+            Check(!ShellIcons.IsPaddedJumbo(canvas), "small centered artwork retains intentional margins");
+        }
+        string icon = Path.Combine(folder, "legacy.ico");
+        string link = Path.Combine(folder, "legacy.lnk");
+        WriteIcon(icon, 16, 32, 48);
+        CreateLink(link, target, icon);
+        foreach (int size in new[] { 35, 43, 48, 72, 96 })
+        using (var image = Read(read, link, size))
+        {
+            Check(image != null && image.Size == new Size(size, size) && Family(image) != '?' &&
+                HasTransparentCorners(image), size + "px legacy shortcut is centered and keeps its transparency");
+        }
+    }
+
+    private static void CheckNativeDetail()
+    {
+        foreach (var format in new[] { PixelFormat.Format32bppArgb, PixelFormat.Format32bppPArgb })
+        using (var icon = new Bitmap(48, 48, format))
+        {
+            using (var graphics = Graphics.FromImage(icon)) graphics.Clear(Color.FromArgb(40, 40, 40));
+            for (int y = 0; y < 48; y++)
+                for (int x = 23; x < 48; x++)
+                {
+                    int shade = x == 23 ? 78 : x == 24 ? 182 : 220;
+                    icon.SetPixel(x, y, Color.FromArgb(shade, shade, shade));
+                }
+            icon.SetPixel(10, 10, Color.FromArgb(128, 64, 88, 120));
+            icon.SetPixel(11, 10, Color.White);
+            var edge = icon.GetPixel(10, 10);
+            ShellIcons.EnhanceIconDetail(icon);
+            int left = icon.GetPixel(23, 20).R, right = icon.GetPixel(24, 20).R;
+            Check(left < 78 && left >= 64 && right > 182 && right <= 196 &&
+                icon.GetPixel(22, 20).R == 40 && icon.GetPixel(25, 20).R == 220 &&
+                icon.GetPixel(10, 10) == edge && icon.GetPixel(11, 10).ToArgb() == Color.White.ToArgb(),
+                "Native 48px detail improves without overshoot or alpha changes in " + format);
+        }
+    }
+
     private static void CheckConcurrentIconReaders(MethodInfo read, string shortcut)
     {
-        var errors = new Exception[3];
+        var sizes = new[] { 35, 43, 48, 72 };
+        var errors = new Exception[sizes.Length];
         var workers = new Thread[errors.Length];
         using (var start = new ManualResetEvent(false))
         {
@@ -78,8 +133,8 @@ internal static class IconResolutionChecks
                     {
                         start.WaitOne();
                         for (int attempt = 0; attempt < 16; attempt++)
-                            using (var image = Read(read, shortcut, 72))
-                                if (image == null || image.Width != 72)
+                            using (var image = Read(read, shortcut, sizes[slot]))
+                                if (image == null || image.Width != sizes[slot])
                                     throw new InvalidOperationException("The shell image was not available.");
                     }
                     catch (Exception error) { errors[slot] = error; }

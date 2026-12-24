@@ -46,7 +46,7 @@ internal static class GroupNameEditor
         return editor;
     }
 
-    private sealed class NameBox : TextBox
+    internal sealed class NameBox : TextBox
     {
         internal bool Composing;
         protected override void WndProc(ref Message message)

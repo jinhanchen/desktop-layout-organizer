@@ -52,10 +52,10 @@ internal static class GroupStartupChecks
                 Mark("loaded");
                 if ((int)pending.GetValue(app.GroupIcons) != 0) throw new TimeoutException("Icons did not finish.");
                 int count = windows.Sum(w => ((Dictionary<string, Bitmap>)cache.GetValue(w)).Count);
-                var requested = typeof(GroupWindow).GetField("requestedIconPixels", Private);
+                var requested = typeof(GroupWindow).GetField("iconRequests", Private);
                 foreach (var window in windows)
                 {
-                    var requests = (Dictionary<string, int>)requested.GetValue(window);
+                    var requests = (Dictionary<string, GroupIconLoader.Request>)requested.GetValue(window);
                     var images = (Dictionary<string, Bitmap>)cache.GetValue(window);
                     foreach (var path in requests.Keys.Where(path => !images.ContainsKey(path)))
                         Report.Add("unavailable=" + windows.IndexOf(window) + "/" + window.Group.Paths.IndexOf(path));

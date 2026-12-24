@@ -29,6 +29,7 @@ internal sealed partial class Organizer : ApplicationContext
     private readonly HashSet<string> desktopFolders = new HashSet<string>(GroupItems.PathComparer);
     private long nextIconCheck;
     private readonly DesktopIconRefresh iconRefresh;
+    private readonly DesktopShortcutChanges shortcutChanges;
     private readonly DesktopIconAudit iconAudit;
     private bool syncingDesktopIcons;
     private SettingsWindow manager;
@@ -141,6 +142,7 @@ internal sealed partial class Organizer : ApplicationContext
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+        if (desktopFolders.Count > 0) shortcutChanges = new DesktopShortcutChanges(desktopFolders);
         timer.Start();
         if (file != null && file.Recovered)
             tray.ShowBalloonTip(4500, "已从备份恢复", "上次的布局文件无法读取，已加载最近可用的备份。", ToolTipIcon.Info);
@@ -250,7 +252,17 @@ internal sealed partial class Organizer : ApplicationContext
         }
         if (activation != null && activation.WaitOne(0)) Open();
         RefreshVisibility();
+        if (shortcutChanges != null && !dragging && !DisplaySwitching)
+            RefreshShortcutImages(shortcutChanges.TakeReady());
         if (now >= nextIconCheck) SyncDesktopIcons(false);
+    }
+
+    internal void RefreshShortcutImages(string[] paths)
+    {
+        if (disposed || paths == null) return;
+        foreach (var window in windows) window.InvalidateShortcutImages(paths);
+        if (DesktopLayerReady && desktopLayer.InvalidateShortcutImages(paths))
+            LoadDesktopLayerImages(desktopLayer);
     }
 
     private void SyncDesktopIcons(bool forceScan)
@@ -392,12 +404,14 @@ internal sealed partial class Organizer : ApplicationContext
         RefreshVisibility();
     }
 
+    private bool DisplaySwitching { get { return transition.Pending || Volatile.Read(ref displayEvent) != 0; } }
+
     private void RefreshVisibility()
     {
         long now = clock.ElapsedMilliseconds;
         bool foreground = now < foregroundUntil;
         forceItem.Checked = foreground;
-        bool switching = transition.Pending || Volatile.Read(ref displayEvent) != 0;
+        bool switching = DisplaySwitching;
         IntPtr desktop = Platform.DesktopHost();
         var nextIconWindow = Platform.DesktopIconWindow(desktop);
         iconWindowMissingSince = nextIconWindow == IntPtr.Zero ? iconWindowMissingSince ?? now : (long?)null;
@@ -406,6 +420,7 @@ internal sealed partial class Organizer : ApplicationContext
         if (iconWindowChanged)
         {
             CloseDesktopLayer();
+            if (iconWindow != IntPtr.Zero) desktopInventory.Invalidate();
             iconWindow = nextIconWindow;
             nextIconCheck = 0;
         }
@@ -431,7 +446,7 @@ internal sealed partial class Organizer : ApplicationContext
         if (foreground)
         {
             foreach (var window in windows)
-                if (!window.Visible) window.Show();
+                window.ShowInDesktopOrder();
         }
         else
         {
@@ -442,8 +457,8 @@ internal sealed partial class Organizer : ApplicationContext
                 Platform.KeepAtBottom(handles);
             foreach (var window in windows)
             {
-                if (placed && !window.Visible) window.ShowInDesktopOrder();
-                else if (!placed && window.Visible) window.Hide();
+                if (placed) window.ShowInDesktopOrder();
+                else if (window.Visible) window.Hide();
             }
         }
         if (iconWindowChanged && iconRefresh != null && iconWindow != IntPtr.Zero) SyncDesktopIcons(true);
@@ -1018,7 +1033,11 @@ internal sealed partial class Organizer : ApplicationContext
     private void RefreshItems(params Group[] changed)
     {
         foreach (var window in windows)
-            if (changed.Length == 0 || Array.IndexOf(changed, window.Group) >= 0) window.RefreshPanel();
+            if (changed.Length == 0 || Array.IndexOf(changed, window.Group) >= 0)
+            {
+                window.DiscardRemovedIcons();
+                window.RefreshPanel();
+            }
         if (manager != null) manager.SyncGroups();
     }
 
@@ -1173,6 +1192,7 @@ internal sealed partial class Organizer : ApplicationContext
             if (manager != null) manager.Dispose();
             if (iconAudit != null) iconAudit.Dispose();
             if (iconRefresh != null) iconRefresh.Dispose();
+            if (shortcutChanges != null) shortcutChanges.Dispose();
             if (desktopMarquee != null) desktopMarquee.Dispose();
             if (desktopFilter != null) desktopFilter.Dispose();
             foreach (var window in windows) window.Dispose();

@@ -6,7 +6,7 @@ using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
-internal sealed class GroupWindow : Form
+internal sealed partial class GroupWindow : Form
 {
     private readonly Organizer context;
     private PlacedGroup item;
@@ -14,7 +14,11 @@ internal sealed class GroupWindow : Form
     private bool placing, pointerInside, hoverTitle, showingInDesktopOrder;
     internal Group Group { get { return item.Group; } }
     private readonly Dictionary<string, Bitmap> icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, int> requestedIconPixels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, GroupIconLoader.Request> iconRequests =
+        new Dictionary<string, GroupIconLoader.Request>(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> failedIcons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    private readonly Timer iconRetry = new Timer { Interval = 1500 };
+    private readonly HashSet<string> retriedIcons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     private readonly WeakReference<GroupWindow> iconOwner;
     private int hoverItem = -1, hoverAction = -1, dropIndex = -1;
     private readonly ItemHover hoverFade;
@@ -41,6 +45,8 @@ internal sealed class GroupWindow : Form
     private Point dragStart;
     private Rectangle original;
     private ContextMenuStrip menu;
+    private Point? contextDown;
+    private string contextPath;
     private const int BadgeAction = 3;
     private bool badgePressed;
     private Point badgeDown;
@@ -61,6 +67,12 @@ internal sealed class GroupWindow : Form
         });
         lastListDisplay = item.Group.ListDisplay;
         scrollTimer.Tick += delegate { ScrollFrame(); };
+        iconRetry.Tick += delegate { RetryFailedIcons(true); };
+        renameDelay.Tick += delegate {
+            renameDelay.Stop();
+            if (Visible && !item.Collapsed && SelectedPath == pendingRename &&
+                MouseButtons == MouseButtons.None && !moving && !Resizing) BeginItemRename();
+        };
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
@@ -134,15 +146,22 @@ internal sealed class GroupWindow : Form
 
     internal void ShowInDesktopOrder()
     {
+        if (Visible && WindowState != FormWindowState.Minimized) return;
         // ShowWindow(SW_SHOWNOACTIVATE) can still raise a non-activating form.
         // Its hidden HWND has already been placed immediately above the desktop.
         showingInDesktopOrder = true;
-        try { Show(); }
+        try
+        {
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) Platform.RestoreWithoutActivation(Handle);
+        }
         finally { showingInDesktopOrder = false; }
     }
 
     protected override void WndProc(ref Message message)
     {
+        if (message.Msg == 0x001f || (message.Msg == 0x0215 && message.LParam != IntPtr.Zero))
+            contextDown = null; // WM_CANCELMODE or capture transferred to another window.
         if (message.Msg == 0x0021) // WM_MOUSEACTIVATE, including Windows hover activation
         {
             message.Result = new IntPtr(3); // MA_NOACTIVATE still delivers the mouse input
@@ -336,7 +355,10 @@ internal sealed class GroupWindow : Form
     {
         if (Disposing || IsDisposed) return;
         if (SelectedPath != null && (item.Collapsed || !item.Group.Paths.Contains(SelectedPath)))
+        {
+            renameDelay.Stop();
             SelectedPath = null;
+        }
         ResetScrollMode();
         if (!item.Collapsed)
         {
@@ -530,9 +552,7 @@ internal sealed class GroupWindow : Form
             int side = Math.Min(ListIcon, Math.Max(1, cell.Width - Px(10)));
             int left = cell.Left + Px(5);
             DrawItemIcon(graphics, path, new Rectangle(left, cell.Top + (cell.Height - side) / 2, side, side));
-            int nameLeft = left + side + Px(9);
-            DrawText(graphics, Organizer.ItemName(path), label,
-                new Rectangle(nameLeft, cell.Top, Math.Max(1, cell.Right - nameLeft - Px(5)), cell.Height),
+            DrawText(graphics, Organizer.ItemName(path), label, LabelBounds(cell),
                 ink, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             return;
         }
@@ -542,10 +562,7 @@ internal sealed class GroupWindow : Form
         int inset = compact ? Math.Max(Px(2), (cell.Height - iconSide - Px(31)) / 2) : 0;
         DrawItemIcon(graphics, path, new Rectangle(cell.Left + (cell.Width - iconSide) / 2,
             cell.Top + inset, iconSide, iconSide));
-        int pad = Px(compact ? 1 : 3);
-        var textArea = new Rectangle(cell.Left + pad, cell.Top + inset + iconSide + Px(compact ? 2 : 5),
-            Math.Max(1, cell.Width - pad * 2), Px(31));
-        DrawText(graphics, Organizer.ItemName(path), label, textArea, ink,
+        DrawText(graphics, Organizer.ItemName(path), label, LabelBounds(cell), ink,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -594,22 +611,68 @@ internal sealed class GroupWindow : Form
     {
         Bitmap icon;
         icons.TryGetValue(path, out icon);
-        int requested;
-        if ((!requestedIconPixels.TryGetValue(path, out requested) || requested != pixels) &&
-            !path.StartsWith(@"\") && context.GroupIcons.TryRequest(iconOwner, path, pixels))
-            requestedIconPixels[path] = pixels;
+        GroupIconLoader.Request requested;
+        if ((!iconRequests.TryGetValue(path, out requested) || requested.Pixels != pixels) && !path.StartsWith(@"\"))
+        {
+            var request = context.GroupIcons.TryRequest(iconOwner, path, pixels);
+            if (request != null)
+            {
+                iconRequests[path] = request;
+                failedIcons.Remove(path);
+            }
+        }
         return icon ?? defaultIcon;
     }
 
-    internal bool AcceptIcon(string path, int pixels, Bitmap icon)
+    internal void RetryFailedIcons(bool automatic = false)
     {
-        if (icon == null) return false;
-        int requested;
-        if (!requestedIconPixels.TryGetValue(path, out requested) || requested != pixels)
+        iconRetry.Stop();
+        if (failedIcons.Count == 0) return;
+        // One delayed retry per path. A different failing shortcut must not wake
+        // every permanently unavailable item. F5 can always request another read.
+        foreach (string path in new List<string>(failedIcons))
         {
-            icon.Dispose();
+            if (automatic && !retriedIcons.Add(path)) continue;
+            iconRequests.Remove(path);
+            failedIcons.Remove(path);
+        }
+        if (Visible && !Resizing) QueueVisibleIcons();
+    }
+
+    internal void InvalidateShortcutImages(IEnumerable<string> paths)
+    {
+        bool changed = false;
+        foreach (string path in paths)
+        {
+            if (!iconRequests.Remove(path)) continue;
+            failedIcons.Remove(path);
+            retriedIcons.Remove(path);
+            changed = true;
+        }
+        // Keep the previous bitmap visible until the replacement is ready.
+        if (changed && Visible && !Resizing) QueueVisibleIcons();
+    }
+
+    internal bool AcceptIcon(GroupIconLoader.Request result)
+    {
+        string path = result.Path;
+        Bitmap icon = result.Image;
+        result.Image = null;
+        // Removing and re-adding a shortcut can issue two reads at the same size.
+        GroupIconLoader.Request requested;
+        if (!iconRequests.TryGetValue(path, out requested) || requested != result)
+        {
+            if (icon != null) icon.Dispose();
             return false;
         }
+        if (icon == null)
+        {
+            failedIcons.Add(path);
+            if (!retriedIcons.Contains(path)) iconRetry.Start();
+            return false;
+        }
+        failedIcons.Remove(path);
+        retriedIcons.Remove(path);
         Bitmap previous;
         if (icons.TryGetValue(path, out previous)) previous.Dispose();
         icons[path] = icon;
@@ -642,6 +705,7 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        renameDelay.Stop();
         if (item.Collapsed || e.Delta == 0) return;
         var viewport = ItemViewport();
         int step = item.Group.Compact && !item.Group.ListDisplay ? viewport.CellHeight : Px(56);
@@ -692,9 +756,16 @@ internal sealed class GroupWindow : Form
         return item.Collapsed ? -1 : ItemViewport().Hit(point);
     }
 
+    private string ContextPathAt(Point point)
+    {
+        int index = ResizeHit(point) == ResizeEdge.None ? ItemAt(point) : -1;
+        return index < 0 ? null : item.Group.Paths[index];
+    }
+
     internal void SetSelection(string path)
     {
         if (SelectedPath == path) return;
+        renameDelay.Stop();
         SelectedPath = path;
         RefreshPanel();
     }
@@ -702,13 +773,32 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        renameDelay.Stop();
+        pendingRename = null;
+        contextDown = null;
         if (e.Button == MouseButtons.Right)
         {
+            if (badgePressed)
+            {
+                badgePressed = false;
+                RefreshPanel();
+            }
+            if ((moving || Resizing) && Bounds == original)
+            {
+                moving = false;
+                resizeEdges = ResizeEdge.None;
+                context.CancelDrag();
+            }
+            // The right button takes over an item click before its drag starts.
+            // Releasing either button first must not start a rename or a drag.
+            if (armedPath != null && InsideDragThreshold(itemStart, e.Location)) armedPath = null;
             // Match Explorer: open on release, and stop the row scrolling under the pointer.
             if (!moving && !Resizing && armedPath == null)
             {
                 scrollTimer.Stop();
                 scrollTarget = scrollOffset;
+                contextDown = e.Location;
+                contextPath = ContextPathAt(e.Location);
             }
             return;
         }
@@ -734,6 +824,8 @@ internal sealed class GroupWindow : Form
             scrollTimer.Stop();
             scrollTarget = scrollOffset;
             armedPath = item.Group.Paths[index];
+            if (SelectedPath == armedPath && e.Clicks == 1 && ModifierKeys == Keys.None &&
+                LabelBounds(ItemViewport().Cell(index)).Contains(e.Location)) pendingRename = armedPath;
             itemStart = e.Location;
             Capture = true;
             context.SelectGroupItem(this, armedPath);
@@ -765,6 +857,7 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (contextDown.HasValue && !InsideDragThreshold(contextDown.Value, e.Location)) contextDown = null;
         if (badgePressed && e.Button == MouseButtons.Left)
         {
             if (InsideDragThreshold(badgeDown, e.Location)) return;
@@ -869,15 +962,25 @@ internal sealed class GroupWindow : Form
             if (badge.Contains(e.Location)) ShowSymbolMenu(badge);
             return;
         }
-        if (e.Button == MouseButtons.Right && ClientRectangle.Contains(e.Location) &&
-            !moving && !Resizing && armedPath == null)
+        if (e.Button == MouseButtons.Right)
         {
-            ShowMenu(e.Location);
+            var start = contextDown;
+            contextDown = null;
+            if (start.HasValue && ClientRectangle.Contains(e.Location) &&
+                InsideDragThreshold(start.Value, e.Location) && ContextPathAt(e.Location) == contextPath &&
+                !moving && !Resizing && armedPath == null)
+                ShowMenu(e.Location);
             return;
         }
         if (e.Button != MouseButtons.Left) return;
         if (armedPath != null)
         {
+            if (pendingRename == armedPath && e.Clicks == 1 && InsideDragThreshold(itemStart, e.Location) &&
+                ItemAt(e.Location) == item.Group.Paths.IndexOf(armedPath))
+            {
+                renameDelay.Interval = SystemInformation.DoubleClickTime;
+                renameDelay.Start();
+            }
             armedPath = null;
             Capture = false;
         }
@@ -909,9 +1012,12 @@ internal sealed class GroupWindow : Form
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
         base.OnMouseDoubleClick(e);
+        pendingRename = null;
+        renameDelay.Stop();
         int index = ItemAt(e.Location);
         if (e.Button != MouseButtons.Left || index < 0 || ResizeHit(e.Location) != ResizeEdge.None) return;
-        Organizer.OpenPath(item.Group.Paths[index]);
+        if (ModifierKeys == Keys.Alt) ShellItemMenu.SHObjectProperties(Handle, 2, item.Group.Paths[index], null);
+        else Organizer.OpenPath(item.Group.Paths[index]);
     }
 
     private int InsertionAt(Point point)
@@ -1008,24 +1114,52 @@ internal sealed class GroupWindow : Form
         var group = item.Group;
         menu = SettingsWindow.CreateSymbolMenu(group, label, Px(20), key =>
             context.SetGroupAppearance(group, key, group.AccentColor, this));
-        menu.Show(this, new Point(badge.Left, badge.Bottom + Px(4)));
+        ShowGroupPopup(new Point(badge.Left, badge.Bottom + Px(4)));
+    }
+
+    private void ShowGroupPopup(Point location)
+    {
+        // The grid must stay non-activating. Without an active owner, WinForms can
+        // immediately dismiss the first menu after the manager has closed.
+        var popup = menu;
+        var host = new Form {
+            FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual, Opacity = 0,
+            Bounds = new Rectangle(PointToScreen(location), new Size(1, 1))
+        };
+        popup.Closed += delegate { host.Dispose(); };
+        popup.Disposed += delegate { host.Dispose(); };
+        try
+        {
+            host.Show();
+            host.Activate();
+            popup.Show(this, location);
+        }
+        finally { if (!popup.Visible) host.Dispose(); }
     }
 
     private void ShowMenu(Point location)
     {
-        int index = ResizeHit(location) == ResizeEdge.None ? ItemAt(location) : -1;
-        if (index >= 0) context.SelectGroupItem(this, item.Group.Paths[index]);
+        string path = ContextPathAt(location);
+        CancelPendingRename();
+        toolTip.Hide(this);
+        if (path != null)
+        {
+            context.SelectGroupItem(this, path);
+            ShellItemMenu.ShowSelection(this, PointToScreen(location), new[] { path }, delegate {
+                if (SelectedPath == path) BeginItemRename();
+            });
+            return;
+        }
+        // The title menu manages the current selection. Empty cells have no item target.
+        if (!item.Collapsed && ItemViewport().Area.Contains(location)) context.SelectGroupItem(null, null);
         if (menu != null) menu.Dispose();
         menu = new ContextMenuStrip();
-        if (index >= 0)
+        if (SelectedPath != null && item.Group.Paths.Contains(SelectedPath))
         {
-            string path = item.Group.Paths[index];
-            menu.Items.Add("打开", null, delegate { Organizer.OpenPath(path); });
-            menu.Items.Add("复制路径", null, delegate {
-                try { Clipboard.SetText(path); }
-                catch (ExternalException) { System.Media.SystemSounds.Beep.Play(); }
-            });
-            menu.Items.Add("从分组移除此引用", null, delegate { context.RemovePath(item.Group, path); });
+            string selected = SelectedPath;
+            menu.Items.Add("从格子移除「" + Organizer.ItemName(selected).Replace("&", "&&") + "」的引用",
+                null, delegate { context.RemovePath(item.Group, selected); });
             menu.Items.Add(new ToolStripSeparator());
         }
         menu.Items.Add("添加文件或快捷方式…", null, delegate { context.AddFiles(item.Group); });
@@ -1053,7 +1187,7 @@ internal sealed class GroupWindow : Form
         menu.Items.Add(size);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("删除分组…", null, delegate { context.RemoveGroup(item.Group); });
-        menu.Show(this, location);
+        ShowGroupPopup(location);
     }
 
     protected override void Dispose(bool disposing)
@@ -1066,6 +1200,9 @@ internal sealed class GroupWindow : Form
             // The wallpaper provider can pump a close message from inside LayerSurface.Present.
             if (!updatingLayer && surface != null) { surface.Dispose(); surface = null; }
             layerRetry.Dispose();
+            iconRetry.Dispose();
+            renameDelay.Dispose();
+            if (namePopup != null) namePopup.Dispose();
             scrollTimer.Dispose();
             defaultIcon.Dispose();
             foreach (var icon in icons.Values) if (icon != null) icon.Dispose();

@@ -23,6 +23,9 @@ internal static class DesktopZOrderChecks
     [DllImport("user32.dll")] private static extern IntPtr GetTopWindow(IntPtr parent);
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] private static extern IntPtr GetActiveWindow();
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -49,6 +52,7 @@ internal static class DesktopZOrderChecks
             Application.SetCompatibleTextRenderingDefault(false);
             Run();
             CheckLogon(Path.Combine(args[0], args[1] + "-login.xml"));
+            CheckRefreshRecovery(Path.Combine(args[0], args[1] + "-refresh.xml"));
             return results.Any(line => line.StartsWith("FAIL", StringComparison.Ordinal)) ? 1 : 0;
         }
         catch (Exception error) { results.Add("FAIL " + error); return 1; }
@@ -143,6 +147,31 @@ internal static class DesktopZOrderChecks
             }
 
             CheckShellInsertionPoint(organizer, host.Handle);
+
+            // A background helper can have WS_EX_NOACTIVATE without being a
+            // tool window or a click-through overlay. Explorer can leave it
+            // beneath the desktop while dismissing the Refresh menu.
+            using (var helper = new DesktopIndicator(plain: true))
+            {
+                helper.Show();
+                Require((GetWindowLong(helper.Handle, -20) & 0x080000a0) == 0x08000000 &&
+                    SetWindowPos(helper.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0213) &&
+                    IsWindowVisible(helper.Handle) && Below(host.Handle, helper.Handle),
+                    "Could not place a nonactivating window behind the desktop.");
+                Refresh(organizer);
+                CheckOrder("desktop refresh with a nonactivating background window", organizer, firstPage, above, host.Handle);
+                foreach (var grid in Field<List<GroupWindow>>(organizer, "windows"))
+                    Require(SetWindowPos(grid.Handle, new IntPtr(1), 0, 0, 0, 0, 0x0213) &&
+                        Below(host.Handle, grid.Handle), "Could not displace grids behind the desktop.");
+                using (var dialog = new OrdinaryApplication())
+                {
+                    Refresh(organizer);
+                    CheckOrder("recover displaced grids below Run", organizer, firstPage,
+                        above.Concat(new[] { dialog.Handle }).ToList(), host.Handle);
+                }
+                Refresh(organizer);
+                CheckOrder("dismiss Run after desktop refresh", organizer, firstPage, above, host.Handle);
+            }
 
             // Exercise the real tray Open handler with a real settings form backed by an empty fixture inventory.
             using (var panel = new SettingsWindow(organizer, data.Groups, () => new DesktopView.DesktopItem[0], null, true, false))
@@ -270,6 +299,116 @@ internal static class DesktopZOrderChecks
         }
     }
 
+    private static void PumpUntil(Func<bool> completed, string operation)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!completed() && clock.ElapsedMilliseconds < 4000)
+        {
+            Application.DoEvents();
+            Thread.Sleep(5);
+        }
+        Require(completed(), "Timeout during " + operation);
+    }
+
+    private static void CheckRefreshRecovery(string path)
+    {
+        var data = new OrganizerData { UseDesktopLayer = true, Groups = { new Group { Name = "Recovery" } } };
+        using (var reading = new ManualResetEvent(false))
+        using (var release = new ManualResetEvent(false))
+        using (var app = new Organizer(new DataFile(path), data, null, true))
+        using (var host = new DesktopFixture())
+        {
+            Field<System.Windows.Forms.Timer>(app, "timer").Stop();
+            var grid = Field<List<GroupWindow>>(app, "windows").Single();
+            string response = "First";
+            var reader = new DesktopInventoryReader(delegate {
+                var name = Volatile.Read(ref response);
+                if (name == null) return null;
+                if (name == "Retired") { reading.Set(); release.WaitOne(5000); }
+                return new[] { new DesktopView.DesktopItem { Name = name, Path = Application.ExecutablePath } };
+            });
+            typeof(Organizer).GetField("desktopInventory", PrivateInstance).SetValue(app, reader);
+            Action sync = () => typeof(Organizer).GetMethod("SyncDesktopIcons", PrivateInstance)
+                .Invoke(app, new object[] { true });
+            Func<bool> idle = () => Field<Delegate>(app, "desktopLayerRead") == null;
+            Func<DesktopLayerWindow> layer = () => Field<DesktopLayerWindow>(app, "desktopLayer");
+            host.AddList();
+            Refresh(app);
+            PumpUntil(() => grid.Visible && idle(), "first desktop");
+            var original = layer();
+            var bounds = grid.Bounds;
+            ShowWindow(grid.Handle, 0); // Explorer can change WS_VISIBLE outside WinForms.
+            Require(!IsWindowVisible(grid.Handle), "Could not hide native grid window.");
+            Refresh(app);
+            results.Add((IsWindowVisible(grid.Handle) ? "PASS" : "FAIL") + " native grid visibility restored");
+            using (var panel = new Form())
+            {
+                panel.Show();
+                panel.Activate();
+                ShowWindow(grid.Handle, 7); // SW_SHOWMINNOACTIVE
+                Require(IsIconic(grid.Handle) && GetActiveWindow() == panel.Handle, "Could not minimize grid behind panel.");
+                Refresh(app);
+                Require(!IsIconic(grid.Handle) && grid.Bounds == bounds, "Minimized grid did not recover in place.");
+                Require(GetActiveWindow() == panel.Handle && Below(panel.Handle, grid.Handle) &&
+                    Below(grid.Handle, host.Handle), "Grid restoration changed focus or window order.");
+                results.Add("PASS minimized grid restored in place without stealing focus");
+            }
+
+            var transition = Field<DisplayTransition>(app, "transition");
+            var active = Field<Topology>(app, "active");
+            transition.MarkChanged(0);
+            transition.Observe(active, active, 0, false);
+            sync();
+            results.Add((grid.Visible && layer() == original ? "PASS" : "FAIL") + " screen-change hint retains desktop");
+            transition.Observe(active, active, 1500, false);
+            sync();
+            PumpUntil(() => grid.Visible && idle(), "resume after display change");
+
+            original = layer();
+            response = null;
+            for (int i = 0; i < 6; i++)
+            {
+                sync();
+                PumpUntil(idle, "short Explorer failure");
+            }
+            results.Add((grid.Visible && layer() == original ? "PASS" : "FAIL") + " failed refresh burst retains desktop");
+            response = "Retired";
+            sync();
+            Require(reading.WaitOne(2000), "Old inventory did not start.");
+            host.ReplaceList();
+            response = "Current";
+            Refresh(app);
+            try { PumpUntil(() => grid.Visible && idle(), "replacement Explorer list before old read returns"); }
+            finally { release.Set(); }
+            var rows = (ListView)layer().Controls[0];
+            results.Add((rows.Items.Count == 1 && rows.Items[0].Text == "Current" ? "PASS" : "FAIL") +
+                " replacement list rejects stale inventory");
+            response = null;
+            sync();
+            PumpUntil(idle, "first persistent failure");
+            typeof(Organizer).GetField("desktopReadFailureSince", PrivateInstance).SetValue(app,
+                Field<Stopwatch>(app, "clock").ElapsedMilliseconds - 3000);
+            sync();
+            PumpUntil(idle, "persistent failure fallback");
+            Require(layer() == null && !grid.Visible, "Stale desktop blocked Explorer after a sustained failure.");
+            response = "Recovered";
+            Field<System.Windows.Forms.Timer>(app, "timer").Start();
+            PumpUntil(() => grid.Visible && layer() != null, "automatic recovery after persistent failure");
+            host.Dispose();
+            Refresh(app);
+            Require(!grid.Visible && layer() == null, "Orphaned desktop after Explorer shutdown.");
+            using (var replacement = new DesktopFixture())
+            {
+                replacement.AddList();
+                PumpUntil(() => grid.Visible && layer() != null, "Explorer host recreation");
+                Require(Below(grid.Handle, replacement.Handle) && grid.Bounds == bounds &&
+                    ((ListView)layer().Controls[0]).Items[0].Text == "Recovered", "Replacement desktop stale or behind host.");
+            }
+            results.Add("PASS persistent failure fallback and automatic recovery across Explorer restart");
+            Require(!File.Exists(path), "Recovery rewrote the layout.");
+        }
+    }
+
     private static void CheckShellInsertionPoint(Organizer organizer, IntPtr host)
     {
         using (var boundary = new Form { TopMost = true })
@@ -367,6 +506,7 @@ internal static class DesktopZOrderChecks
     private sealed class DesktopIndicator : Form
     {
         private readonly bool clickThrough;
+        private readonly bool plain;
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
         {
@@ -374,18 +514,19 @@ internal static class DesktopZOrderChecks
             {
                 var parameters = base.CreateParams;
                 parameters.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
-                parameters.ExStyle |= clickThrough ? 0x20 : 0x80; // WS_EX_TRANSPARENT or WS_EX_TOOLWINDOW
+                if (!plain) parameters.ExStyle |= clickThrough ? 0x20 : 0x80; // WS_EX_TRANSPARENT or WS_EX_TOOLWINDOW
                 return parameters;
             }
         }
 
-        internal DesktopIndicator(bool clickThrough = false)
+        internal DesktopIndicator(bool clickThrough = false, bool plain = false)
         {
             this.clickThrough = clickThrough;
+            this.plain = plain;
             StartPosition = FormStartPosition.Manual;
             Bounds = new System.Drawing.Rectangle(32, 32, 160, 42);
             FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = clickThrough;
+            ShowInTaskbar = clickThrough || plain;
             if (clickThrough) Opacity = 0.99;
         }
     }
@@ -467,6 +608,14 @@ internal static class DesktopZOrderChecks
             if (CreateWindowEx(0, "SysListView32", "", 0x50000000, 0, 0, 800, 600,
                 Platform.DesktopViewWindow(Handle), IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero) == IntPtr.Zero)
                 throw new Win32Exception();
+        }
+
+        public void ReplaceList()
+        {
+            var old = Platform.DesktopIconWindow(Handle);
+            Require(DestroyWindow(old), "Could not destroy old desktop list.");
+            AddList();
+            Require(Platform.DesktopIconWindow(Handle) != old, "Expected replacement list.");
         }
 
         public void Dispose()

@@ -25,7 +25,7 @@ internal sealed class DesktopMarquee : IDisposable
     private readonly Hook callback;
     private readonly DesktopIconFilter filter;
     private readonly Timer timer;
-    private readonly GridGuideWindow[] edges = new GridGuideWindow[4];
+    private Outline outline;
     private IntPtr handle;
     private Snapshot current;
     private Point beginning, endpoint;
@@ -156,39 +156,83 @@ internal sealed class DesktopMarquee : IDisposable
         if (!moved && (Math.Abs(endpoint.X - beginning.X) >= SystemInformation.DragSize.Width / 2 ||
             Math.Abs(endpoint.Y - beginning.Y) >= SystemInformation.DragSize.Height / 2)) moved = true;
         Rectangle bounds = Rectangle.FromLTRB(Math.Min(beginning.X, endpoint.X), Math.Min(beginning.Y, endpoint.Y),
-            Math.Max(beginning.X, endpoint.X) + 1, Math.Max(beginning.Y, endpoint.Y) + 1);
+            Math.Max(beginning.X, endpoint.X), Math.Max(beginning.Y, endpoint.Y));
         if (released)
         {
             var snapshot = current;
             current = null;
             timer.Stop();
-            HideEdges();
+            HideOutline();
+            // Preserve the inclusive hit test even though the native frame excludes the far edge.
+            bounds.Width++;
+            bounds.Height++;
             filter.ApplyDesktopSelection(snapshot, moved ? bounds : Rectangle.Empty, add, toggle);
         }
         else if (moved)
         {
-            SetEdge(0, new Rectangle(bounds.Left, bounds.Top, bounds.Width, 1));
-            SetEdge(1, new Rectangle(bounds.Left, bounds.Bottom - 1, bounds.Width, 1));
-            SetEdge(2, new Rectangle(bounds.Left, bounds.Top, 1, bounds.Height));
-            SetEdge(3, new Rectangle(bounds.Right - 1, bounds.Top, 1, bounds.Height));
+            if (outline == null) outline = new Outline(TranslucentSelection());
+            outline.Show(bounds);
         }
     }
 
-    private void SetEdge(int index, Rectangle rectangle)
+    private static bool TranslucentSelection()
     {
-        if (edges[index] == null) edges[index] = new GridGuideWindow(true);
-        edges[index].SetLine(rectangle);
+        if (SystemInformation.HighContrast) return false;
+        try
+        {
+            const string key = @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            return !object.Equals(Microsoft.Win32.Registry.GetValue(key, "ListviewAlphaSelect", 1), 0);
+        }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (System.Security.SecurityException) { return false; }
+        catch (System.IO.IOException) { return false; }
     }
 
-    private void HideEdges()
+    // Only needed when masking icons in the old Explorer view. DesktopLayerWindow
+    // already lets SysListView32 draw and track the selection rectangle itself.
+    internal sealed class Outline : IDisposable
     {
-        foreach (var edge in edges)
-            if (edge != null) edge.SetLine(Rectangle.Empty);
+        internal readonly GridGuideWindow[] Edges = new GridGuideWindow[4];
+        internal readonly GridGuideWindow Fill;
+
+        internal Outline(bool translucent)
+        {
+            if (translucent)
+            {
+                Fill = new GridGuideWindow(GridGuideWindow.Kind.SelectionFill);
+                if (Fill.Handle == IntPtr.Zero) Fill = null;
+            }
+            var kind = Fill != null ? GridGuideWindow.Kind.SelectionEdge : GridGuideWindow.Kind.Dotted;
+            for (int i = 0; i < Edges.Length; ++i) Edges[i] = new GridGuideWindow(kind);
+        }
+
+        internal void Show(Rectangle bounds)
+        {
+            bounds.Width = Math.Max(1, bounds.Width);
+            bounds.Height = Math.Max(1, bounds.Height);
+            if (Fill != null) Fill.SetLine(Rectangle.Inflate(bounds, -1, -1));
+            Edges[0].SetLine(new Rectangle(bounds.Left, bounds.Top, bounds.Width, 1));
+            Edges[1].SetLine(new Rectangle(bounds.Left, bounds.Bottom - 1, bounds.Width, 1));
+            Edges[2].SetLine(new Rectangle(bounds.Left, bounds.Top, 1, bounds.Height));
+            Edges[3].SetLine(new Rectangle(bounds.Right - 1, bounds.Top, 1, bounds.Height));
+        }
+
+        public void Dispose()
+        {
+            if (Fill != null) Fill.Dispose();
+            foreach (var edge in Edges) edge.Dispose();
+        }
+    }
+
+    private void HideOutline()
+    {
+        if (outline != null) outline.Dispose();
+        outline = null;
     }
 
     public void Cancel()
     {
-        HideEdges();
+        HideOutline();
         current = null;
         held = released = false;
         timer.Stop();
@@ -202,7 +246,6 @@ internal sealed class DesktopMarquee : IDisposable
             handle = IntPtr.Zero;
         }
         timer.Dispose();
-        foreach (var edge in edges)
-            if (edge != null) edge.Dispose();
+        HideOutline();
     }
 }

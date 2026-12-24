@@ -52,6 +52,19 @@ internal sealed class LayerSurface : IDisposable
     [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
     private static extern int SetWindowLong(IntPtr window, int index, int value);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetLayeredWindowAttributes(IntPtr window, uint colorKey, byte alpha, uint flags);
+
+    internal static void MakeEditorOpaque(IntPtr editor)
+    {
+        // GDI on the glass desktop can leave alpha at zero even for solid text
+        // and selection fills. Redirect only the temporary EDIT child, keeping
+        // native theme colors, caret, selection and IME rendering.
+        if (editor == IntPtr.Zero || (GetWindowLong(editor, GwlExStyle) & LayeredStyle) != 0) return;
+        if (Enable(editor) && !SetLayeredWindowAttributes(editor, 0, 255, 2)) // LWA_ALPHA
+            Disable(editor);
+    }
+
     public LayerSurface(Size dimensions)
     {
         Dimensions = dimensions;

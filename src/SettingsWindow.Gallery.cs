@@ -65,6 +65,7 @@ internal sealed partial class SettingsWindow
         private static extern bool BitBlt(IntPtr target, int x, int y, int width, int height,
             IntPtr source, int sourceX, int sourceY, int operation);
         private GalleryEntry hover, pressed, keyboard;
+        private GalleryEntry contextEntry;
         private Point? pointerOnScreen;
         private readonly ItemHover hoverFade;
         private Keys activationKey;
@@ -95,6 +96,7 @@ internal sealed partial class SettingsWindow
         internal void Reload(IList<Group> groups)
         {
             int offset = -AutoScrollPosition.Y;
+            contextEntry = null;
             CancelPress();
             activationKey = Keys.None;
             UpdateHover(null);
@@ -250,9 +252,11 @@ internal sealed partial class SettingsWindow
         {
             base.OnMouseMove(e);
             pointerOnScreen = PointToScreen(e.Location);
-            if (pressed != null && !new Rectangle(pressPoint.X - SystemInformation.DragSize.Width / 2,
-                pressPoint.Y - SystemInformation.DragSize.Height / 2, SystemInformation.DragSize.Width,
-                SystemInformation.DragSize.Height).Contains(e.Location)) CancelPress();
+            if ((pressed != null || contextEntry != null) && !InsideClick(e.Location))
+            {
+                contextEntry = null;
+                CancelPress();
+            }
             UpdateHover(At(e.Location));
         }
         internal void ClearHover() { pointerOnScreen = null; UpdateHover(null); }
@@ -265,6 +269,20 @@ internal sealed partial class SettingsWindow
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
+            contextEntry = null;
+            if (e.Button == MouseButtons.Right)
+            {
+                // Disarm single-click launch before either mouse button can be released.
+                pressed = null;
+                activationKey = Keys.None;
+                var entry = At(e.Location);
+                if (entry == null || entry.Action != GalleryAction.Item) return;
+                Focus();
+                SetKeyboard(entry);
+                contextEntry = entry;
+                pressPoint = e.Location;
+                return;
+            }
             if (e.Button != MouseButtons.Left) return;
             Focus();
             pressed = e.Clicks == 1 ? At(e.Location) : null;
@@ -273,22 +291,65 @@ internal sealed partial class SettingsWindow
         }
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (e.Button == MouseButtons.Right)
+            {
+                var target = contextEntry;
+                contextEntry = null;
+                base.OnMouseUp(e);
+                if (target != null && target == At(e.Location) && InsideClick(e.Location))
+                    ShowItemMenu(target, e.Location);
+                return;
+            }
             var chosen = pressed;
             CancelPress();
             base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Left && chosen != null && chosen == At(e.Location)) ActivateEntry(chosen);
+            if (e.Button == MouseButtons.Left && chosen != null && chosen == At(e.Location) && InsideClick(e.Location))
+                ActivateEntry(chosen);
+        }
+        private bool InsideClick(Point point)
+        {
+            Size size = SystemInformation.DragSize;
+            return new Rectangle(pressPoint.X - size.Width / 2, pressPoint.Y - size.Height / 2,
+                size.Width, size.Height).Contains(point);
+        }
+
+        private void ShowItemMenu(GalleryEntry entry, Point location)
+        {
+            activationKey = Keys.None;
+            CancelPress();
+            if (entry.Group.Paths.Contains(entry.Path))
+                ShellItemMenu.ShowSelection(this, PointToScreen(location), new[] { entry.Path }, null);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keys)
+        {
+            if ((keys == Keys.Apps || keys == (Keys.Shift | Keys.F10)) &&
+                keyboard != null && keyboard.Action == GalleryAction.Item)
+            {
+                if ((msg.LParam.ToInt64() & (1L << 30)) == 0)
+                {
+                    var target = keyboard;
+                    EnsureVisible(target);
+                    var bounds = ViewBounds(target);
+                    ShowItemMenu(target, new Point(bounds.Left + bounds.Width / 2, bounds.Bottom));
+                }
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keys);
         }
         private void CancelPress() { pressed = null; if (Capture) Capture = false; }
         protected override void OnMouseCaptureChanged(EventArgs e) { base.OnMouseCaptureChanged(e); if (!Capture) pressed = null; }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
+            contextEntry = null;
             CancelPress();
             base.OnMouseWheel(e);
             RefreshPointerTarget();
         }
         protected override void OnScroll(ScrollEventArgs e)
         {
+            contextEntry = null;
             base.OnScroll(e);
             CancelPress();
             RefreshPointerTarget();
@@ -310,6 +371,7 @@ internal sealed partial class SettingsWindow
         }
         protected override void OnLostFocus(EventArgs e)
         {
+            contextEntry = null;
             activationKey = Keys.None;
             CancelPress();
             base.OnLostFocus(e);

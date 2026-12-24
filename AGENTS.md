@@ -13,4 +13,5 @@
 图标清晰度用 `pwsh -NoProfile -File ./qa/check-icon-resolution.ps1` 验证。测试使用带不同颜色分辨率帧的临时快捷方式，同时检查透明度和快捷方式角标。
 自研桌面窗口用 `pwsh -NoProfile -File ./qa/check-desktop-layer.ps1` 在隔离桌面验证图标避让、焦点、多选、右键菜单分流、F5 刷新重绘、DPI 和连续加载。空满切换使用模拟状态，无需改动真实回收站。
 用 `pwsh -NoProfile -File ./qa/check-group-startup.ps1 -Runs 5` 在隔离桌面只读当前布局，分开测量格子首帧和首屏图标加载完成时间。对比前后版本时单独运行，加 `-ExpectedIcons 数量` 确保首屏图标数一致。
+新增快捷方式要在 `pwsh -NoProfile -File ./qa/check-desktop-layer.ps1` 里同时测被格子遮挡和落入格子间隙的情况。Explorer 仍为已收纳项目保留坐标，验收时检查未分类列的下一格和点击目标。
 登录启动用 `pwsh -NoProfile -File ./tests/check-desktop-zorder.ps1` 验证 Explorer 延迟出现、首次读取失败自动重试、格子显示前去重和托盘静默启动。只测格子首帧的脚本不会挂载桌面窗口。

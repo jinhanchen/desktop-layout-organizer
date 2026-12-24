@@ -26,12 +26,14 @@ internal sealed class DesktopLayerWindow : Control
     private bool highContrast;
     private Rectangle screenArea;
     private DesktopView.DesktopItem[] displayed;
+    internal int ArtworkRevision { get; private set; }
     private DesktopView.DesktopItem[] pendingLayout;
     private long pendingSince, pendingDeadline;
     private ILookup<string, ListViewItem> artworkRows;
     private Point sourceOffset;
     private Rectangle[] reservedAreas = new Rectangle[0];
     private Rectangle[] workAreas = new Rectangle[0];
+    private Point[] groupedSlots = new Point[0];
 
     [StructLayout(LayoutKind.Sequential)]
     private struct NativePoint { public int X, Y; }
@@ -69,19 +71,29 @@ internal sealed class DesktopLayerWindow : Control
         icons.LargeImageList = images;
         Controls.Add(icons);
         icons.ContextRequest = ShowItemMenu;
+        icons.PointerMenu = RequestPointerMenu;
         icons.MouseDown += delegate(object sender, MouseEventArgs args) {
             if ((args.Button == MouseButtons.Left || args.Button == MouseButtons.Right) && DesktopInput != null)
                 DesktopInput();
         };
         icons.KeyDown += DesktopKeyDown;
+        icons.LostFocus += delegate { if (DesktopBlur != null) DesktopBlur(); };
+        icons.BeforeLabelEdit += BeginRename;
+        icons.AfterLabelEdit += EndRename;
         icons.ItemActivate += delegate {
             var items = SelectedItems();
+            if (ModifierKeys == Keys.Alt && items.Length == 1 && items[0].Path != null)
+            {
+                ShellItemMenu.SHObjectProperties(Handle, 2, items[0].Path, null);
+                return;
+            }
             if (items.Length > 15 && MessageBox.Show(this, "要同时打开选中的 " + items.Length + " 个项目吗？",
                 "打开桌面项目", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2)
                 != DialogResult.Yes) return;
             foreach (var item in items) ItemLauncher.OpenDesktopItem(item);
         };
         icons.ItemDrag += delegate {
+            icons.CancelChord();
             var paths = icons.SelectedItems.Cast<ListViewItem>()
                 .Select(row => ((DesktopView.DesktopItem)row.Tag).Path).Where(path => path != null).ToArray();
             if (paths.Length > 0) icons.DoDragDrop(new DataObject(DataFormats.FileDrop, paths), DragDropEffects.Copy);
@@ -90,6 +102,78 @@ internal sealed class DesktopLayerWindow : Control
 
     internal event Action RefreshRequested;
     internal event Action DesktopInput;
+    internal event Action DesktopBlur;
+    internal Func<ItemRename, string, IWin32Window, string> RenameItem;
+    internal Func<Keys, bool> GroupKey;
+    private ItemRename editing;
+    internal bool InputBusy { get { return MenuOpen || editing != null; } }
+
+    internal void FocusForGroup()
+    {
+        if (Visible && !icons.Focused) icons.Focus();
+    }
+
+    private void BeginRename(object sender, LabelEditEventArgs e)
+    {
+        e.CancelEdit = true;
+        if (RenameItem == null || editing != null || e.Item < 0 || icons.SelectedItems.Count != 1) return;
+        var row = icons.Items[e.Item];
+        var item = row.Tag as DesktopView.DesktopItem;
+        if (!row.Selected || item == null || string.IsNullOrEmpty(item.Path)) return;
+        try
+        {
+            var edit = new ItemRename(item.Path, row.Text);
+            LayerSurface.MakeEditorOpaque(icons.EditControl);
+            editing = edit;
+            e.CancelEdit = false;
+            BeginInvoke(new Action(delegate {
+                if (editing == edit) icons.SelectFileStem(edit);
+            }));
+        }
+        catch (Exception error)
+        {
+            editing = null;
+            e.CancelEdit = true;
+            System.Diagnostics.Trace.WriteLine(error);
+        }
+    }
+
+    private void EndRename(object sender, LabelEditEventArgs e)
+    {
+        var edit = editing;
+        e.CancelEdit = true; // Explorer inventory owns the caption, even on a failed rename.
+        if (edit == null || e.Label == null || e.Item < 0 || e.Item >= icons.Items.Count)
+        {
+            editing = null;
+            return;
+        }
+        var row = icons.Items[e.Item];
+        string value = e.Label;
+        BeginInvoke(new Action(delegate {
+            try
+            {
+                if (IsDisposed || RenameItem == null || row.ListView != icons) return;
+                string renamed = RenameItem(edit, value, this);
+                if (renamed == null || row.ListView != icons) return;
+                var item = (DesktopView.DesktopItem)row.Tag;
+                item.Path = renamed;
+                item.Name = row.Text = value.Trim();
+                artworkRows = null;
+                displayed = null; // Rebuild image keys and bounds on the next inventory.
+            }
+            finally { editing = null; }
+        }));
+    }
+
+    private void EditSelected()
+    {
+        if (icons.SelectedItems.Count != 1) return;
+        var row = icons.SelectedItems[0];
+        if (((DesktopView.DesktopItem)row.Tag).Path == null) return;
+        icons.Focus();
+        row.Focused = true;
+        row.BeginEdit();
+    }
 
     internal void ClearSelection()
     {
@@ -127,11 +211,20 @@ internal sealed class DesktopLayerWindow : Control
 
     private void DesktopKeyDown(object sender, KeyEventArgs args)
     {
-        if (MenuOpen) return;
+        if (InputBusy) return;
+        if (GroupKey != null && GroupKey(args.KeyData)) { args.SuppressKeyPress = true; return; }
         if (DesktopInput != null && (args.KeyCode == Keys.Escape || args.KeyData == (Keys.Control | Keys.A) ||
             (args.KeyCode >= Keys.Left && args.KeyCode <= Keys.Down))) DesktopInput();
         switch (args.KeyData)
         {
+            case Keys.F2:
+                EditSelected();
+                break;
+            case Keys.Alt | Keys.Enter:
+                var selected = SelectedItems();
+                if (selected.Length == 1 && selected[0].Path != null)
+                    ShellItemMenu.SHObjectProperties(Handle, 2, selected[0].Path, null);
+                break;
             case Keys.Control | Keys.A:
                 icons.BeginUpdate();
                 try
@@ -152,6 +245,7 @@ internal sealed class DesktopLayerWindow : Control
                 if (paths.Length > 0) CopyPaths(paths, args.Shift);
                 break;
             case Keys.F5:
+                ArtworkRevision++;
                 foreach (string key in imageIndices.Keys) refreshAfter[key] = DateTime.MinValue;
                 if (RefreshRequested != null) RefreshRequested();
                 break;
@@ -172,9 +266,9 @@ internal sealed class DesktopLayerWindow : Control
     }
 
     internal bool UpdateDesktop(Rectangle area, Glass background, IntPtr source, DesktopView.DesktopItem[] items,
-        Rectangle[] groups = null, Rectangle[] work = null, int pixels = 0)
+        Rectangle[] groups = null, Rectangle[] work = null, int pixels = 0, Point[] hiddenSlots = null)
     {
-        if (MenuOpen) return true;
+        if (InputBusy) return true;
         var position = new NativePoint { X = area.X, Y = area.Y };
         if (!ScreenToClient(host, ref position) || GetParent(Handle) != host) return false;
         var origin = new NativePoint();
@@ -194,8 +288,11 @@ internal sealed class DesktopLayerWindow : Control
         if (icons.UseDesktopSelectionStyles(source)) displayed = null;
         groups = groups ?? new Rectangle[0];
         work = work ?? new[] { area };
-        if (!reservedAreas.SequenceEqual(groups) || !workAreas.SequenceEqual(work))
+        hiddenSlots = hiddenSlots ?? new Point[0];
+        if (!reservedAreas.SequenceEqual(groups) || !workAreas.SequenceEqual(work) ||
+            !groupedSlots.SequenceEqual(hiddenSlots))
         {
+            groupedSlots = hiddenSlots;
             reservedAreas = groups;
             workAreas = work;
             displayed = null;
@@ -218,18 +315,41 @@ internal sealed class DesktopLayerWindow : Control
     internal static DesktopView.DesktopItem[] LooseItems(IEnumerable<DesktopView.DesktopItem> inventory,
         IEnumerable<string> grouped)
     {
+        Point[] ignored;
+        return LooseItems(inventory, grouped, out ignored);
+    }
+
+    internal static DesktopView.DesktopItem[] LooseItems(IEnumerable<DesktopView.DesktopItem> inventory,
+        IEnumerable<string> grouped, out Point[] hiddenSlots)
+    {
         var excluded = new HashSet<string>(grouped, GroupItems.PathComparer);
-        return inventory.Where(item => !string.IsNullOrEmpty(item.Name) &&
-            (item.Path == null || !excluded.Contains(item.Path))).ToArray();
+        var loose = new List<DesktopView.DesktopItem>();
+        var slots = new List<Point>();
+        foreach (var item in inventory)
+        {
+            if (item.Path != null && excluded.Contains(item.Path))
+            {
+                if (item.Position.HasValue) slots.Add(item.Position.Value);
+            }
+            else if (!string.IsNullOrEmpty(item.Name)) loose.Add(item);
+        }
+        hiddenSlots = slots.ToArray();
+        return loose.ToArray();
     }
 
     // On a successful drop, remove the reference from the current list before
     // painting the new group cell. No shell round trip or desktop file change.
     internal void ExcludeGroupedItems(IEnumerable<string> paths)
     {
-        if (displayed == null || IsDisposed) return;
-        var remaining = LooseItems(displayed, paths);
-        if (remaining.Length == displayed.Length) return;
+        if (IsDisposed || icons.Items.Count == 0) return;
+        // A rename invalidates the layout snapshot before Explorer catches up.
+        // The live rows already carry the new path and can be grouped immediately.
+        var current = displayed ?? icons.Items.Cast<ListViewItem>()
+            .Select(row => (DesktopView.DesktopItem)row.Tag).ToArray();
+        Point[] released;
+        var remaining = LooseItems(current, paths, out released);
+        if (remaining.Length == current.Length) return;
+        groupedSlots = groupedSlots.Concat(released).ToArray();
         SetItems(remaining, sourceOffset);
         icons.Update();
     }
@@ -320,13 +440,22 @@ internal sealed class DesktopLayerWindow : Control
             int correction = 0;
             bool calibrated = false;
             var spacing = icons.ItemSpacing();
+            var origin = icons.PointToScreen(offset);
+            // Skip covered cells before assigning the overflow so an earlier
+            // shortcut isn't sent past a later one by collision recovery.
+            var available = groupedSlots.Where(p => {
+                var cell = new Rectangle(origin.X + p.X - (spacing.Width - IconSize) / 2,
+                    origin.Y + p.Y, spacing.Width, spacing.Height);
+                return !reservedAreas.Any(cell.IntersectsWith);
+            }).ToArray();
+            var positions = VisiblePositions(items, available, workAreas, origin);
             for (int index = 0; index < items.Length; index++)
             {
                 var item = items[index];
                 var row = icons.Items[index];
                 if (item.Position.HasValue)
                 {
-                    var point = Point.Add(item.Position.Value, new Size(offset));
+                    var point = Point.Add(positions[index].Value, new Size(offset));
                     if (!calibrated && item.VisualTopInset.HasValue)
                     {
                         row.Position = point;
@@ -354,6 +483,41 @@ internal sealed class DesktopLayerWindow : Control
             sourceOffset = offset;
         }
         finally { icons.EndUpdate(); }
+    }
+
+    // Explorer still counts grouped files when it places a new shortcut. Reuse
+    // their actual grid anchors on the same display, keeping the shell snapshot
+    // intact for refresh, hit testing and restoring the native desktop.
+    internal static Point?[] VisiblePositions(DesktopView.DesktopItem[] items, Point[] hidden,
+        Rectangle[] work, Point origin)
+    {
+        var positions = items.Select(item => item.Position).ToArray();
+        if (hidden.Length == 0) return positions;
+        foreach (var screen in work)
+        {
+            var area = screen;
+            area.Offset(-origin.X, -origin.Y);
+            var rows = Enumerable.Range(0, items.Length)
+                .Where(i => items[i].Path != null && positions[i].HasValue && area.Contains(positions[i].Value))
+                .OrderBy(i => positions[i].Value.X).ThenBy(i => positions[i].Value.Y).ToArray();
+            if (rows.Length == 0) continue;
+            var occupied = new HashSet<Point>(positions.Where(p => p.HasValue).Select(p => p.Value));
+            var holes = hidden.Where(area.Contains).Distinct().Where(p => !occupied.Contains(p))
+                .OrderBy(p => p.X).ThenBy(p => p.Y).ToArray();
+            // Only move the overflow. Keep existing rows in the leading columns
+            // and preserve the relative order of several newly created shortcuts.
+            int count = 0;
+            for (int k = rows.Length - 1; k >= 0 && count < holes.Length; k--)
+            {
+                var p = positions[rows[k]].Value;
+                var hole = holes[count];
+                if (p.X < hole.X || (p.X == hole.X && p.Y <= hole.Y)) break;
+                count++;
+            }
+            for (int k = 0; k < count; k++)
+                positions[rows[rows.Length - count + k]] = holes[k];
+        }
+        return positions;
     }
 
     private void AvoidGroups()
@@ -417,6 +581,20 @@ internal sealed class DesktopLayerWindow : Control
     }
 
     private static string ItemKey(DesktopView.DesktopItem item) { return ImageKey(item) ?? "::" + item.Name; }
+
+    internal bool InvalidateShortcutImages(IEnumerable<string> paths)
+    {
+        if (displayed == null || IsDisposed) return false;
+        bool changed = false;
+        foreach (var path in paths)
+        {
+            if (!ArtworkRows.Contains(path)) continue;
+            if (imageIndices.ContainsKey(path)) refreshAfter[path] = DateTime.MinValue;
+            changed = true;
+        }
+        if (changed) ArtworkRevision++;
+        return changed;
+    }
 
     internal string[] MissingImages()
     {
@@ -490,7 +668,7 @@ internal sealed class DesktopLayerWindow : Control
         }
     }
 
-    private static void CopyPaths(string[] paths, bool asText)
+    internal static void CopyPaths(string[] paths, bool asText)
     {
         try
         {
@@ -506,22 +684,22 @@ internal sealed class DesktopLayerWindow : Control
         catch (ExternalException) { System.Media.SystemSounds.Beep.Play(); }
     }
 
-    internal static bool UseCommonMenu(DesktopView.DesktopItem[] selection, Keys modifiers)
-    {
-        return (modifiers & Keys.Shift) == 0 && selection.Length != 0 &&
-            selection.All(item => !string.IsNullOrEmpty(item.Path));
-    }
-
     private bool ShowItemMenu(IntPtr coordinates)
     {
-        if (MenuOpen) return true;
+        if (InputBusy) return true;
         int packed = unchecked((int)coordinates.ToInt64());
         Point screen;
         ListViewItem row;
         if (packed == -1)
         {
+            // Group windows deliberately leave keyboard focus on the desktop list.
+            if (GroupKey != null && GroupKey(Keys.Apps)) return true;
             row = icons.FocusedItem;
-            if (row == null || !row.Selected) return false;
+            if (row == null || !row.Selected)
+            {
+                if (icons.SelectedItems.Count == 0) return false;
+                row = icons.SelectedItems[0];
+            }
             var bounds = row.Bounds;
             screen = icons.PointToScreen(new Point(bounds.Left + bounds.Width / 2, bounds.Bottom));
         }
@@ -543,58 +721,39 @@ internal sealed class DesktopLayerWindow : Control
             MenuOpen = true;
             var selection = SelectedItems();
             var targets = selection.Select(ImageKey).ToArray();
-            if (UseCommonMenu(selection, ModifierKeys))
-            {
-                var action = ShellItemMenu.ShowCommon(screen, targets.Length == 1);
-                if (IsDisposed || !IsHandleCreated) return true;
-                switch (action)
-                {
-                    case ShellItemMenu.ActionId.Open:
-                        ItemLauncher.OpenDesktopItem(selection[0]);
-                        return true;
-                    case ShellItemMenu.ActionId.Copy:
-                    case ShellItemMenu.ActionId.CopyPath:
-                        CopyPaths(targets, action == ShellItemMenu.ActionId.CopyPath);
-                        return true;
-                    case ShellItemMenu.ActionId.Properties:
-                        if (!ShellItemMenu.SHObjectProperties(Handle, 2, targets[0], null))
-                            System.Media.SystemSounds.Beep.Play();
-                        return true;
-                    case ShellItemMenu.ActionId.More: break;
-                    default: return true;
-                }
-            }
-            using (var menu = ShellItemMenu.CreateSelection(Handle, targets))
-            {
-                if (menu == null)
-                {
-                    System.Media.SystemSounds.Beep.Play();
-                    return true;
-                }
-                if (!IsDisposed && IsHandleCreated) menu.Show(Handle, screen);
-            }
+            Action rename = selection.Length == 1 && selection[0].Path != null
+                ? (Action)EditSelected : null;
+            ShellItemMenu.ShowSelection(this, screen, targets, rename);
         }
-        catch (ExternalException error) { System.Diagnostics.Trace.WriteLine(error); }
         finally { MenuOpen = false; }
         return true;
+    }
+
+    private bool RequestPointerMenu(Point client)
+    {
+        icons.CancelChord();
+        var point = icons.PointToScreen(client);
+        var packed = new IntPtr(unchecked((int)((uint)(ushort)point.X | ((uint)(ushort)point.Y << 16))));
+        // Keep the event position even when the pointer has moved. A blank click
+        // belongs to Explorer, which builds its menu on its own thread.
+        return icons.ContextRequest(packed) || PostMessage(host, 0x007b, icons.Handle, packed);
     }
 
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == 0x004e && message.LParam != IntPtr.Zero && icons.IsHandleCreated &&
-            Marshal.ReadIntPtr(message.LParam) == icons.Handle &&
-            Marshal.ReadInt32(message.LParam, IntPtr.Size * 2) == -5) // NM_RCLICK
+            Marshal.ReadIntPtr(message.LParam) == icons.Handle)
         {
-            // The pointer can move while the UI thread processes a right click.
-            var click = (ListClick)Marshal.PtrToStructure(message.LParam, typeof(ListClick));
-            var point = icons.PointToScreen(click.Action);
-            var packed = new IntPtr(unchecked((int)((uint)(ushort)point.X | ((uint)(ushort)point.Y << 16))));
-            // A blank click belongs to Explorer. Forward it once, without
-            // blocking this UI thread while Explorer builds the desktop menu.
-            if (icons.ContextRequest(packed) || PostMessage(host, 0x007b, icons.Handle, packed))
+            int code = Marshal.ReadInt32(message.LParam, IntPtr.Size * 2);
+            if (code == -156) icons.CancelChord(); // LVN_MARQUEEBEGIN
+            if (code == -5) // NM_RCLICK
             {
-                message.Result = new IntPtr(1); // Suppress the list's default context menu.
-                return;
+                var click = (ListClick)Marshal.PtrToStructure(message.LParam, typeof(ListClick));
+                if (RequestPointerMenu(click.Action))
+                {
+                    message.Result = new IntPtr(1); // Suppress the list's default context menu.
+                    return;
+                }
             }
         }
         if (message.Msg == 0x007b && icons.IsHandleCreated && message.WParam == icons.Handle &&
@@ -679,9 +838,33 @@ internal sealed class DesktopLayerWindow : Control
             IntPtr wparam, IntPtr lparam);
 
         internal Func<IntPtr, bool> ContextRequest;
+        internal Func<Point, bool> PointerMenu;
+        private readonly ListMenuChord menuChord = new ListMenuChord();
+        internal void CancelChord() { menuChord.Cancel(); }
+
+        internal IntPtr EditControl
+        {
+            get { return SendMessage(Handle, 0x1018, IntPtr.Zero, IntPtr.Zero); } // LVM_GETEDITCONTROL
+        }
+
+        internal void SelectFileStem(ItemRename edit)
+        {
+            var box = EditControl;
+            if (box == IntPtr.Zero) return;
+            // Some controls create the editor after LVN_BEGINLABELEDIT returns.
+            LayerSurface.MakeEditorOpaque(box);
+            if (FocusedItem != null && FocusedItem.Text != edit.Label)
+                SetWindowText(box, edit.Label);
+            SendMessage(box, 0x00b1, IntPtr.Zero, new IntPtr(edit.SelectionLength)); // EM_SETSEL
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool SetWindowText(IntPtr window, string text);
 
         protected override void WndProc(ref Message message)
         {
+            Point anchor;
+            if (menuChord.TryGetMenu(ref message, ClientRectangle, out anchor) && PointerMenu(anchor)) return;
             // A held F5 sends repeated WM_KEYDOWN without a new user request.
             if (message.Msg == 0x0100 && message.WParam == new IntPtr((int)Keys.F5) &&
                 (message.LParam.ToInt64() & (1L << 30)) != 0) return;
@@ -715,6 +898,7 @@ internal sealed class DesktopLayerWindow : Control
             BorderStyle = BorderStyle.None;
             View = View.LargeIcon;
             MultiSelect = true;
+            LabelEdit = true;
             AutoArrange = false;
             HideSelection = true;
             ForeColor = SystemInformation.HighContrast ? SystemColors.WindowText : Color.White;
@@ -792,6 +976,7 @@ internal sealed class DesktopLayerWindow : Control
 
         protected override void OnHandleDestroyed(EventArgs e)
         {
+            CancelChord();
             base.OnHandleDestroyed(e);
             if (appliedFont != IntPtr.Zero) DeleteObject(appliedFont);
             appliedFont = IntPtr.Zero;
@@ -812,9 +997,10 @@ internal sealed class DesktopLayerWindow : Control
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            // Native double buffering enables the translucent selection rectangle.
             desktopStyleSource = IntPtr.Zero;
-            SetWindowTheme(Handle, "Explorer", null);
+            // Explorer's desktop uses Desktop::ListView. Explorer::ListView is for folder windows.
+            SetWindowTheme(Handle, "Desktop", null);
+            // Native double buffering enables the translucent selection rectangle.
             const int flags = DoubleBuffer | TransparentWallpaper;
             SendMessage(Handle, SetExtendedStyle, new IntPtr(flags), new IntPtr(flags));
         }
